@@ -102,7 +102,7 @@ export async function generateSupervisedPlan(input: SupervisedPlannerInput): Pro
     sourceRefs: input.sourceRefs || [],
   });
   const externalModel = parseExternalModelRef(input.supervision.planner.modelRef);
-  let response: { response: string; provider: string; modelId: string; tokensIn: number; tokensOut: number };
+  let response: { response: string; provider: string; modelId: string; tokensIn: number; tokensOut: number; cachedTokens?: number };
   let planningCostUsd = 0;
   if (input.supervision.planner.agentKind === "codex" || externalModel?.agentKind === "codex") {
     if (!externalModel || externalModel.agentKind !== "codex") {
@@ -155,8 +155,9 @@ export async function generateSupervisedPlan(input: SupervisedPlannerInput): Pro
       modelId: internal.modelId || model.modelId,
       tokensIn: internal.tokensIn,
       tokensOut: internal.tokensOut,
+      cachedTokens: internal.cachedTokens,
     };
-    planningCostUsd = estimateCost(response.modelId, response.tokensIn, response.tokensOut);
+    planningCostUsd = estimateCost(response.modelId, response.tokensIn, response.tokensOut, response.cachedTokens ?? 0);
   }
   const parsed = outputSchema.safeParse(parseJson(response.response));
   if (!parsed.success) {

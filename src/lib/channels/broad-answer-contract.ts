@@ -9,6 +9,7 @@ import { isSearchIndexUrl } from "@/lib/channels/web/source-candidate-ranker";
 import { classifyResearchTaskSpec } from "@/lib/channels/web-research-task-spec";
 import { evaluateWebResearchCoverage } from "@/lib/channels/web-research-coverage-contract";
 import type { ResearchSourcePurpose } from "@/lib/channels/web-research-task-spec";
+import { getWorkflowCatalogFieldValues, getWorkflowCatalogNodeTypes } from "@/lib/channels/workflow-node-catalog";
 
 export type BroadContractIssue =
   | "wrong_task_kind"
@@ -199,7 +200,12 @@ function hasInventedNodeName(answer: string): boolean {
     }),
     ...Array.from(answer.matchAll(/\b([a-z]+(?:-[a-z]+)+)\s+(?:node|trigger|tool)\b/g), (match) => match[1]),
   ].filter(Boolean);
-  return candidates.some((phrase) => !realNodes.test(phrase));
+  // The catalog given to the model is the source of truth for what exists (it includes nodes such
+  // as rss-read that the legacy list above never had). Accept either.
+  const catalogNodes = new Set(
+    [...getWorkflowCatalogNodeTypes(), ...getWorkflowCatalogFieldValues()].map((type) => type.toLowerCase()),
+  );
+  return candidates.some((phrase) => !catalogNodes.has(phrase.toLowerCase()) && !realNodes.test(phrase));
 }
 
 function isExampleUrl(url: string): boolean {

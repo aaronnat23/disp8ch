@@ -4,16 +4,15 @@ import { TOOL_LABELS } from "@/lib/engine/tools";
 import { listExternalExtensionInstalls } from "@/lib/extensions/installer";
 import { listExternalSkillPacks } from "@/lib/skills/installer";
 import { getWorkspaceDir } from "@/lib/workspace/files";
+import { getAppVersion } from "@/lib/app-version";
+import {
+  parseExtensionManifest,
+  type ExtensionManifest,
+  type ExtensionMcpServerDeclaration,
+} from "@/lib/extensions/manifest";
+import { checkVersionCompatibility, type CompatibilityResult } from "@/lib/extensions/version-compat";
 
-export type ExtensionManifest = {
-  id: string;
-  name: string;
-  description: string;
-  skills?: string[];
-  runtime?: string;
-  configSchema?: Record<string, unknown>;
-  uiHints?: Record<string, unknown>;
-};
+export type { ExtensionManifest } from "@/lib/extensions/manifest";
 
 export type ExtensionCatalogEntry = {
   id: string;
@@ -41,6 +40,15 @@ export type ExtensionCatalogEntry = {
   scannedAt?: string | null;
   installedAt?: string | null;
   updatedAt?: string | null;
+  /** The manifest's own version, when it declares one. */
+  version?: string | null;
+  /** Whether this app version satisfies the manifest's `engines.disp8ch` range. */
+  compatibility?: CompatibilityResult;
+  /** Why the extension cannot load in this app version, or null when it can. */
+  incompatibleReason?: string | null;
+  keywords?: string[];
+  /** MCP servers the manifest declares, exactly as declared. */
+  mcpServers?: ExtensionMcpServerDeclaration[];
 };
 
 export type AgentSkillEntry = {
@@ -370,6 +378,35 @@ function findBundledManifestPath(extensionDir: string): string | null {
   return fs.existsSync(manifestPath) ? manifestPath : null;
 }
 
+/** Read and validate a manifest file. Null when it is missing or invalid. */
+function readManifestFile(manifestPath: string): ExtensionManifest | null {
+  try {
+    const parsed = parseExtensionManifest(JSON.parse(safeReadFile(manifestPath)));
+    return parsed.ok ? parsed.manifest : null;
+  } catch {
+    return null;
+  }
+}
+
+function manifestDetails(manifest: ExtensionManifest): Pick<
+  ExtensionCatalogEntry,
+  "version" | "compatibility" | "incompatibleReason" | "keywords" | "mcpServers"
+> {
+  const compatibility = checkVersionCompatibility(manifest.engines?.disp8ch, getAppVersion());
+  return {
+    version: manifest.version ?? null,
+    compatibility,
+    incompatibleReason: compatibility.ok ? null : compatibility.reason,
+    keywords: manifest.keywords ?? [],
+    mcpServers: manifest.mcpServers ?? [],
+  };
+}
+
+/** Extensions whose skills and servers may be offered: everything that is compatible. */
+function isUsable(entry: ExtensionCatalogEntry): boolean {
+  return entry.compatibility?.ok !== false;
+}
+
 function parseFrontmatterListValue(value: string): string[] {
   const trimmed = value.trim();
   if (!trimmed) return [];
@@ -672,8 +709,9 @@ export function listBundledExtensions(): ExtensionCatalogEntry[] {
     const manifestPath = findBundledManifestPath(path.join(extensionsRoot, entry));
     if (!manifestPath) continue;
     try {
-      const manifest = JSON.parse(safeReadFile(manifestPath)) as ExtensionManifest;
-      const skillDirs = (manifest.skills ?? []).map((rel) => path.resolve(path.dirname(manifestPath), rel));
+      const manifest = readManifestFile(manifestPath);
+      if (!manifest) continue;
+      const skillDirs = manifest.skills.map((rel) => path.resolve(path.dirname(manifestPath), rel));
       const skillCount = skillDirs.reduce((count, skillDir) => count + listSkillPathsInDir(skillDir).length, 0);
       out.push({
         id: manifest.id,
@@ -697,6 +735,7 @@ export function listBundledExtensions(): ExtensionCatalogEntry[] {
         scannedAt: null,
         installedAt: null,
         updatedAt: null,
+        ...manifestDetails(manifest),
       });
     } catch {
       // Ignore malformed extension manifests.
@@ -715,8 +754,9 @@ export function listInstalledExtensions(): ExtensionCatalogEntry[] {
       continue;
     }
     try {
-      const manifest = JSON.parse(safeReadFile(install.manifestPath)) as ExtensionManifest;
-      const skillDirs = (manifest.skills ?? []).map((rel) => path.resolve(path.dirname(install.manifestPath), rel));
+      const manifest = readManifestFile(install.manifestPath);
+      if (!manifest) continue;
+      const skillDirs = manifest.skills.map((rel) => path.resolve(path.dirname(install.manifestPath), rel));
       const skillCount = skillDirs.reduce((count, skillDir) => count + listSkillPathsInDir(skillDir).length, 0);
       external.push({
         id: manifest.id,
@@ -740,6 +780,7 @@ export function listInstalledExtensions(): ExtensionCatalogEntry[] {
         scannedAt: install.scannedAt,
         installedAt: install.installedAt,
         updatedAt: install.updatedAt,
+        ...manifestDetails(manifest),
       });
     } catch {
       // Ignore malformed external manifests.
@@ -756,8 +797,9 @@ export function listBundledSkillCatalog(): AgentSkillEntry[] {
 
   for (const extension of listBundledExtensions()) {
     try {
-      const manifest = JSON.parse(safeReadFile(extension.manifestPath)) as ExtensionManifest;
-      const skillDirs = (manifest.skills ?? []).map((rel) => path.resolve(path.dirname(extension.manifestPath), rel));
+      const manifest = readManifestFile(extension.manifestPath);
+      if (!manifest) continue;
+      const skillDirs = manifest.skills.map((rel) => path.resolve(path.dirname(extension.manifestPath), rel));
       for (const skillDir of skillDirs) {
         appendSkillDirectoryEntries({
           output: standaloneBundled,
@@ -779,10 +821,13 @@ export function listInstalledSkillCatalog(options?: SkillCatalogOptions): AgentS
   const out: AgentSkillEntry[] = [];
   collectStandaloneSkillEntries(out, options);
 
-  for (const extension of listInstalledExtensions()) {
+  // An extension this app version cannot run offers no skills. Agents keep their selection,
+  // so the skills come back once it is compatible again.
+  for (const extension of listInstalledExtensions().filter(isUsable)) {
     try {
-      const manifest = JSON.parse(safeReadFile(extension.manifestPath)) as ExtensionManifest;
-      const skillDirs = (manifest.skills ?? []).map((rel) => path.resolve(path.dirname(extension.manifestPath), rel));
+      const manifest = readManifestFile(extension.manifestPath);
+      if (!manifest) continue;
+      const skillDirs = manifest.skills.map((rel) => path.resolve(path.dirname(extension.manifestPath), rel));
       for (const skillDir of skillDirs) {
         appendSkillDirectoryEntries({
           output: out,
@@ -804,10 +849,11 @@ export function listInstalledSkillInventory(options?: SkillCatalogOptions): Agen
   const out: AgentSkillInventoryEntry[] = [];
   collectStandaloneSkillInventoryEntries(out, options);
 
-  for (const extension of listInstalledExtensions()) {
+  for (const extension of listInstalledExtensions().filter(isUsable)) {
     try {
-      const manifest = JSON.parse(safeReadFile(extension.manifestPath)) as ExtensionManifest;
-      const skillDirs = (manifest.skills ?? []).map((rel) => path.resolve(path.dirname(extension.manifestPath), rel));
+      const manifest = readManifestFile(extension.manifestPath);
+      if (!manifest) continue;
+      const skillDirs = manifest.skills.map((rel) => path.resolve(path.dirname(extension.manifestPath), rel));
       for (const skillDir of skillDirs) {
         appendSkillInventoryDirectoryEntries({
           output: out,

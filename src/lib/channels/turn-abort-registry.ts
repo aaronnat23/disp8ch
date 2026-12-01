@@ -3,7 +3,13 @@
  * Lets cancel-turn actually stop in-flight model/planner work.
  */
 
-const registry = new Map<string, { controller: AbortController; reason?: string; createdAt: number }>();
+type AbortEntry = { controller: AbortController; reason?: string; createdAt: number };
+
+// One registry per process. Next.js can load this module once per route bundle, and the
+// turn worker that registers a turn must be seen by the route that runs it and by Stop.
+const REGISTRY_SYMBOL = Symbol.for("disp8ch.turnAbortRegistry");
+const registryHost = globalThis as typeof globalThis & { [REGISTRY_SYMBOL]?: Map<string, AbortEntry> };
+const registry: Map<string, AbortEntry> = registryHost[REGISTRY_SYMBOL] ?? (registryHost[REGISTRY_SYMBOL] = new Map());
 
 export function registerTurnAbort(clientTurnId: string, controller: AbortController = new AbortController()): AbortController {
   registry.set(clientTurnId, { controller, createdAt: Date.now() });

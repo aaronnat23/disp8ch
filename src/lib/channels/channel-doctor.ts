@@ -81,7 +81,7 @@ function diagnoseDiscord(): ChannelDiagnosticResult {
     repairSteps: [],
     severity: "ok",
   };
-  if (!checkEnvKey("DISCORD_BOT_TOKEN")) {
+  if (!checkSecretOrEnvKey("DISCORD_BOT_TOKEN")) {
     result.issues.push("DISCORD_BOT_TOKEN is not set");
     result.repairSteps.push("Add DISCORD_BOT_TOKEN to Settings > Channels or your .env.local file");
     result.repairSteps.push("Create a bot at https://discord.com/developers/applications, add to your server, and copy the token");
@@ -126,8 +126,8 @@ function diagnoseSlack(): ChannelDiagnosticResult {
     severity: "ok",
   };
   const missingKeys: string[] = [];
-  if (!checkEnvKey("SLACK_BOT_TOKEN")) missingKeys.push("SLACK_BOT_TOKEN");
-  if (!checkEnvKey("SLACK_APP_TOKEN")) missingKeys.push("SLACK_APP_TOKEN");
+  if (!checkSecretOrEnvKey("SLACK_BOT_TOKEN")) missingKeys.push("SLACK_BOT_TOKEN");
+  if (!checkSecretOrEnvKey("SLACK_APP_TOKEN")) missingKeys.push("SLACK_APP_TOKEN");
   if (missingKeys.length > 0) {
     result.issues.push(`Missing Slack credentials: ${missingKeys.join(", ")}`);
     result.repairSteps.push("Add SLACK_BOT_TOKEN and SLACK_APP_TOKEN to Settings > Channels");
@@ -149,7 +149,7 @@ function diagnoseBlueBubbles(): ChannelDiagnosticResult {
     repairSteps: [],
     severity: "ok",
   };
-  if (!checkEnvKey("BLUEBUBBLES_PASSWORD")) {
+  if (!checkSecretOrEnvKey("BLUEBUBBLES_PASSWORD")) {
     result.issues.push("BLUEBUBBLES_PASSWORD is not set");
     result.repairSteps.push("Install BlueBubbles server on a Mac with iMessage");
     result.repairSteps.push("Add BLUEBUBBLES_PASSWORD and BLUEBUBBLES_SERVER_URL to Settings > Channels");
@@ -203,8 +203,8 @@ function diagnoseTeams(): ChannelDiagnosticResult {
   };
   applyWebhookRouteCheck(result, "/api/channels/teams");
   const missingKeys: string[] = [];
-  if (!checkEnvKey("TEAMS_APP_ID")) missingKeys.push("TEAMS_APP_ID");
-  if (!checkEnvKey("TEAMS_APP_PASSWORD")) missingKeys.push("TEAMS_APP_PASSWORD");
+  if (!checkSecretOrEnvKey("TEAMS_APP_ID")) missingKeys.push("TEAMS_APP_ID");
+  if (!checkSecretOrEnvKey("TEAMS_APP_PASSWORD")) missingKeys.push("TEAMS_APP_PASSWORD");
   if (missingKeys.length > 0) {
     result.issues.push(`Missing Teams credentials: ${missingKeys.join(", ")}`);
     result.repairSteps.push("Register a bot in Azure Bot Framework at https://dev.botframework.com");

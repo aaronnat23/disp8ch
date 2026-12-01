@@ -2,6 +2,7 @@
   "id": "mattermost",
   "name": "Mattermost",
   "description": "Mattermost coordination guidance for self-hosted team messaging.",
+  "keywords": ["mattermost"],
   "skills": ["./skills"],
   "configSchema": {
     "type": "object",

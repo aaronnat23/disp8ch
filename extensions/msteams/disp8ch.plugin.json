@@ -2,6 +2,7 @@
   "id": "msteams",
   "name": "Microsoft Teams",
   "description": "Microsoft Teams delivery guidance and runtime status for internal coordination flows.",
+  "keywords": ["microsoft teams", "ms teams"],
   "skills": ["./skills"],
   "configSchema": {
     "type": "object",

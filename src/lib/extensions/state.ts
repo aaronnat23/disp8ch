@@ -46,6 +46,19 @@ function ensureExtensionRegistryColumn(): void {
   }
 }
 
+/**
+ * The global switch decides whether an extension's MCP servers may run. Resync after it
+ * changes, from any caller (API, WebChat, CLI). Only the process that runs MCP servers
+ * connects them; others just update the stored records.
+ */
+function syncExtensionServersSoon(): void {
+  void Promise.all([import("@/lib/mcp/registry"), import("@/lib/extensions/lifecycle")])
+    .then(([mcp, lifecycle]) => lifecycle.applyExtensionServerChanges({ connectServers: mcp.hasMcpSyncRun() }))
+    .catch(() => {
+      // Ignore: the next MCP sync reconciles the same records.
+    });
+}
+
 function readManifest(manifestPath: string): ExtensionManifest | null {
   try {
     const raw = fs.readFileSync(manifestPath, "utf8");
@@ -149,6 +162,7 @@ export function setGlobalExtensionEnabled(extensionId: string, enabled: boolean)
     config: normalizeRecord(current.config),
   };
   writeStateMap(map);
+  if (current.enabled !== enabled) syncExtensionServersSoon();
   return buildGlobalExtensionEntries().find((item) => item.id === extensionId) as GlobalExtensionEntry;
 }
 
@@ -173,6 +187,7 @@ export function clearGlobalExtensionState(extensionId: string): void {
   if (!(extensionId in map)) return;
   delete map[extensionId];
   writeStateMap(map);
+  syncExtensionServersSoon();
 }
 
 export function buildGlobalExtensionEntries(agentEnabledExtensions?: string[]): GlobalExtensionEntry[] {

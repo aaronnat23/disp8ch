@@ -6535,21 +6535,18 @@ async function executePendingMutation(pending: PendingMutation, ctx: BuiltinComm
       return `Extension ${updated.name} is now ${enable ? "enabled" : "disabled"} globally.${suffix}`;
     }
     case "extension-install": {
-      const [{ installExternalExtension, listExternalExtensionInstalls }, { reloadExtensionRuntimeRegistry, getExtensionRuntimeStatus }, { buildGlobalExtensionEntries, setGlobalExtensionEnabled }] =
+      const [{ listExternalExtensionInstalls }, { getExtensionRuntimeStatus }, { buildGlobalExtensionEntries }, { installExtension }] =
         await Promise.all([
           import("@/lib/extensions/installer"),
           import("@/lib/extensions/runtime"),
           import("@/lib/extensions/state"),
+          import("@/lib/extensions/lifecycle"),
         ]);
-      const previousIds = new Set(buildGlobalExtensionEntries().map((entry) => entry.id));
-      const installed = installExternalExtension({
+      // Same path as the Extensions page: a new install starts off, and servers resync.
+      const installed = await installExtension({
         source: String(pending.payload.source || ""),
         ref: String(pending.payload.ref || "").trim() || null,
       });
-      if (!previousIds.has(installed.id)) {
-        setGlobalExtensionEnabled(installed.id, false);
-      }
-      await reloadExtensionRuntimeRegistry("reload", installed.id);
       await getExtensionRuntimeStatus();
       const detail = listExternalExtensionInstalls().find((entry) => entry.id === installed.id);
       return [
@@ -6571,14 +6568,14 @@ async function executePendingMutation(pending: PendingMutation, ctx: BuiltinComm
         .join("\n");
     }
     case "extension-update": {
-      const [{ updateExternalExtension, listExternalExtensionInstalls }, { reloadExtensionRuntimeRegistry, getExtensionRuntimeStatus }, { buildGlobalExtensionEntries }] =
+      const [{ listExternalExtensionInstalls }, { getExtensionRuntimeStatus }, { buildGlobalExtensionEntries }, { updateExtension }] =
         await Promise.all([
           import("@/lib/extensions/installer"),
           import("@/lib/extensions/runtime"),
           import("@/lib/extensions/state"),
+          import("@/lib/extensions/lifecycle"),
         ]);
-      const updatedInstall = updateExternalExtension(String(pending.payload.extensionId || ""));
-      await reloadExtensionRuntimeRegistry("reload", updatedInstall.id);
+      const updatedInstall = await updateExtension(String(pending.payload.extensionId || ""));
       await getExtensionRuntimeStatus();
       const detail = listExternalExtensionInstalls().find((entry) => entry.id === updatedInstall.id) ?? updatedInstall;
       return [
@@ -6595,18 +6592,11 @@ async function executePendingMutation(pending: PendingMutation, ctx: BuiltinComm
       ].join("\n");
     }
     case "extension-uninstall": {
-      const [{ uninstallExternalExtension }, { clearGlobalExtensionState }, { pruneExtensionReferences }, { reloadExtensionRuntimeRegistry }] = await Promise.all([
-        import("@/lib/extensions/installer"),
-        import("@/lib/extensions/state"),
-        import("@/lib/agents/registry"),
-        import("@/lib/extensions/runtime"),
-      ]);
+      const { uninstallExtension } = await import("@/lib/extensions/lifecycle");
       const extensionId = String(pending.payload.extensionId || "").trim();
-      const removed = uninstallExternalExtension(extensionId);
+      // Stops its servers before the folder is removed, then forgets its settings and agents.
+      const removed = await uninstallExtension(extensionId);
       if (!removed) return "External extension not found.";
-      clearGlobalExtensionState(extensionId);
-      pruneExtensionReferences(extensionId);
-      await reloadExtensionRuntimeRegistry("uninstall", extensionId);
       return `Removed external extension ${extensionId}.`;
     }
     case "skill-pack-install": {

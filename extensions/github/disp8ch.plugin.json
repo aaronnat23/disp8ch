@@ -2,6 +2,7 @@
   "id": "github",
   "name": "GitHub Ops",
   "description": "GitHub API integration for issues, pull requests, repository search, and commit operations.",
+  "keywords": ["github"],
   "skills": ["./skills"],
   "configSchema": {
     "type": "object",

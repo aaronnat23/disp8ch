@@ -309,6 +309,12 @@ export async function PATCH(request: NextRequest) {
       updated = setAgentExecAllowlist(agent.id, execAllowlist);
     }
 
+    if (JSON.stringify(updated.enabledExtensions) !== JSON.stringify(agent.enabledExtensions)) {
+      // Which agents use an extension decides whether its MCP servers run and who may call them.
+      const { applyExtensionServerChanges } = await import("@/lib/extensions/lifecycle");
+      await applyExtensionServerChanges();
+    }
+
     const state = mergeAgentSkillState(updated);
     return NextResponse.json({
       success: true,

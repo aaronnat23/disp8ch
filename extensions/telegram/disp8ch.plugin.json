@@ -2,6 +2,7 @@
   "id": "telegram",
   "name": "Telegram",
   "description": "Telegram bot delivery, formatting, and runtime status for chat-based operations.",
+  "keywords": ["telegram"],
   "skills": ["./skills"],
   "configSchema": {
     "type": "object",

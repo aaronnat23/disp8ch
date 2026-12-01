@@ -1,27 +1,40 @@
 /**
  * Cost estimation for LLM API calls.
- * Prices are per million tokens (USD) as of early 2026.
+ * Prices are per million tokens (USD). Most entries date from early 2026.
  * Prices are approximate — check provider pricing pages for the latest.
  */
 
 interface ModelPricing {
   inputPerMillion: number;
   outputPerMillion: number;
+  /** Rate for input served from the provider's prompt cache. Defaults to the input rate. */
+  cachedInputPerMillion?: number;
+  /** Multiplier applied during the provider's published peak hours. */
+  peakMultiplier?: number;
 }
 
 const PRICING: Record<string, ModelPricing> = {
-  // Anthropic
-  "claude-opus-4-6":       { inputPerMillion: 15,    outputPerMillion: 75   },
-  "claude-opus-4":         { inputPerMillion: 15,    outputPerMillion: 75   },
-  "claude-sonnet-4-6":     { inputPerMillion: 3,     outputPerMillion: 15   },
-  "claude-sonnet-4":       { inputPerMillion: 3,     outputPerMillion: 15   },
-  "claude-haiku-4-5":      { inputPerMillion: 0.8,   outputPerMillion: 4    },
-  "claude-haiku-4":        { inputPerMillion: 0.8,   outputPerMillion: 4    },
-  "claude-3-5-sonnet":     { inputPerMillion: 3,     outputPerMillion: 15   },
-  "claude-3-5-haiku":      { inputPerMillion: 0.8,   outputPerMillion: 4    },
-  "claude-3-opus":         { inputPerMillion: 15,    outputPerMillion: 75   },
-  "claude-3-sonnet":       { inputPerMillion: 3,     outputPerMillion: 15   },
-  "claude-3-haiku":        { inputPerMillion: 0.25,  outputPerMillion: 1.25 },
+  // Anthropic. Checked against Anthropic's pricing page on 2026-11-05.
+  // Cache reads cost 0.1x the input rate on every model with a row here. The page lists 0.05x for
+  // Opus 5.5 and Sonnet 5.5 and 0.025x for Fable 5.1; those models have no row yet.
+  // Cache writes cost 1.25x (5-minute) or 2x (1-hour) and are NOT modeled: tokens written to the
+  // cache are not counted at all, so a request that writes a large prefix reads low.
+  // Opus 4.5 to 4.8 are listed because an id such as "claude-opus-4-7" would otherwise match the
+  // "claude-opus-4" prefix below and be priced as Opus 4 (3x too high).
+  "claude-opus-4-8":       { inputPerMillion: 5,     outputPerMillion: 25,   cachedInputPerMillion: 0.5   },
+  "claude-opus-4-7":       { inputPerMillion: 5,     outputPerMillion: 25,   cachedInputPerMillion: 0.5   },
+  "claude-opus-4-6":       { inputPerMillion: 5,     outputPerMillion: 25,   cachedInputPerMillion: 0.5   },
+  "claude-opus-4-5":       { inputPerMillion: 5,     outputPerMillion: 25,   cachedInputPerMillion: 0.5   },
+  "claude-opus-4":         { inputPerMillion: 15,    outputPerMillion: 75,   cachedInputPerMillion: 1.5   },
+  "claude-sonnet-4-6":     { inputPerMillion: 3,     outputPerMillion: 15,   cachedInputPerMillion: 0.3   },
+  "claude-sonnet-4":       { inputPerMillion: 3,     outputPerMillion: 15,   cachedInputPerMillion: 0.3   },
+  "claude-haiku-4-5":      { inputPerMillion: 1,     outputPerMillion: 5,    cachedInputPerMillion: 0.1   },
+  "claude-haiku-4":        { inputPerMillion: 0.8,   outputPerMillion: 4,    cachedInputPerMillion: 0.08  },
+  "claude-3-5-sonnet":     { inputPerMillion: 3,     outputPerMillion: 15,   cachedInputPerMillion: 0.3   },
+  "claude-3-5-haiku":      { inputPerMillion: 0.8,   outputPerMillion: 4,    cachedInputPerMillion: 0.08  },
+  "claude-3-opus":         { inputPerMillion: 15,    outputPerMillion: 75,   cachedInputPerMillion: 1.5   },
+  "claude-3-sonnet":       { inputPerMillion: 3,     outputPerMillion: 15,   cachedInputPerMillion: 0.3   },
+  "claude-3-haiku":        { inputPerMillion: 0.25,  outputPerMillion: 1.25, cachedInputPerMillion: 0.025 },
   // OpenAI
   "gpt-4o":                { inputPerMillion: 2.5,   outputPerMillion: 10   },
   "gpt-4o-mini":           { inputPerMillion: 0.15,  outputPerMillion: 0.6  },
@@ -48,9 +61,13 @@ const PRICING: Record<string, ModelPricing> = {
   "mixtral-8x7b-32768":      { inputPerMillion: 0.24, outputPerMillion: 0.24 },
   "gemma2-9b-it":            { inputPerMillion: 0.2,  outputPerMillion: 0.2  },
   // DeepSeek
+  // Off-peak list prices from DeepSeek's pricing page, checked 2026-11-05.
+  // The legacy flash id is served by the current flash model at the same price.
+  "deepseek-flash":        { inputPerMillion: 0.15,  outputPerMillion: 0.6,  cachedInputPerMillion: 0.003, peakMultiplier: 2 },
+  "deepseek-v4-flash":     { inputPerMillion: 0.15,  outputPerMillion: 0.6,  cachedInputPerMillion: 0.003, peakMultiplier: 2 },
+  "deepseek-v4-pro":       { inputPerMillion: 0.66,  outputPerMillion: 1.98, cachedInputPerMillion: 0.022, peakMultiplier: 2 },
   "deepseek-chat":         { inputPerMillion: 0.14,  outputPerMillion: 0.28 },
   "deepseek-reasoner":     { inputPerMillion: 0.55,  outputPerMillion: 2.19 },
-  "deepseek-v4-flash":     { inputPerMillion: 0.14,  outputPerMillion: 0.28 },
   // Mistral
   "mistral-large-latest":  { inputPerMillion: 2,     outputPerMillion: 6    },
   "mistral-small-latest":  { inputPerMillion: 0.1,   outputPerMillion: 0.3  },
@@ -88,12 +105,38 @@ export function getModelPricing(modelId: string): ModelPricing | null {
   return null;
 }
 
-/** Estimate cost in USD for a model call */
-export function estimateCost(modelId: string, tokensIn: number, tokensOut: number): number {
+/**
+ * DeepSeek's published peak windows: 01:00-04:00 and 06:00-10:00 UTC, Monday to
+ * Friday. Chinese public holidays are also off-peak; this does not model them, so
+ * an estimate on those days runs high rather than low.
+ */
+function isDeepSeekPeak(at: Date): boolean {
+  const day = at.getUTCDay();
+  if (day === 0 || day === 6) return false;
+  const hour = at.getUTCHours();
+  return (hour >= 1 && hour < 4) || (hour >= 6 && hour < 10);
+}
+
+/**
+ * Estimate cost in USD for a model call.
+ * @param cachedTokens portion of tokensIn served from the provider's prompt cache.
+ * @param at when the call ran, for providers whose rates vary by time of day.
+ */
+export function estimateCost(
+  modelId: string,
+  tokensIn: number,
+  tokensOut: number,
+  cachedTokens = 0,
+  at: Date = new Date(),
+): number {
   const pricing = getModelPricing(modelId);
   if (!pricing) return 0;
-  return (
-    (tokensIn  / 1_000_000) * pricing.inputPerMillion +
+  const cached = Math.min(Math.max(0, cachedTokens), Math.max(0, tokensIn));
+  const multiplier = pricing.peakMultiplier && isDeepSeekPeak(at) ? pricing.peakMultiplier : 1;
+  const cachedRate = pricing.cachedInputPerMillion ?? pricing.inputPerMillion;
+  return multiplier * (
+    ((tokensIn - cached) / 1_000_000) * pricing.inputPerMillion +
+    (cached / 1_000_000) * cachedRate +
     (tokensOut / 1_000_000) * pricing.outputPerMillion
   );
 }

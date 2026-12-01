@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { getTurnAbortSignal, TurnCancelledError } from "@/lib/agents/turn-usage-meter";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { lookup as dnsLookup } from "node:dns/promises";
@@ -10,6 +12,16 @@ import crypto from "node:crypto";
 import { Agent, type Dispatcher } from "undici";
 import { logger } from "@/lib/utils/logger";
 import { getSqlite } from "@/lib/db";
+import { getModelContextWindow } from "@/lib/agents/context-windows";
+import {
+  buildTruncationNotice,
+  findTruncationNotice,
+  isSelfBoundedTool,
+  isSpillableTool,
+  isSpilledToolResultPath,
+  spillToolOutput,
+  type TruncationNoticeReason,
+} from "@/lib/engine/tool-result-storage";
 import { recordTelemetryEvent } from "@/lib/telemetry";
 import { runHooks } from "@/lib/hooks";
 import {
@@ -36,17 +48,20 @@ import {
 import { listWorkflowTemplateCatalog, resolveWorkflowTemplateReference } from "@/lib/workflows/template-catalog";
 import { getAgentTool, listAgentTools, listEnabledAgentToolsForAgent, type WorkflowAgentTool } from "@/lib/workflows/agent-tools";
 import { sanitizeHostExecEnv } from "@/lib/security/host-env";
-import { formatShellSandboxStatus, getShellSandboxConfig, runShellCommand } from "@/lib/security/shell-sandbox";
+import { buildShellInvocation, formatShellSandboxStatus, getShellSandboxConfig, runShellCommand } from "@/lib/security/shell-sandbox";
 import { assertAllowedWebsiteUrl, extractBlockedSearchTargets } from "@/lib/security/website-policy";
 import { resolveSecretValue } from "@/lib/secrets/store";
+import { resolveChannelCredential } from "@/lib/channels/channel-credentials";
 import { redactSecretsDeep } from "@/lib/workflows/secret-redaction";
 import {
   assertCanonicalPathInsideRoot,
   assertNoSymlinkedSensitiveTarget,
   extractSensitivePathMatchesFromCommand,
+  createSensitiveEntryGuard,
   getSensitivePathMatch,
 } from "@/lib/security/path-safety";
 import { protectedMemoryPathReason } from "@/lib/security/memory-file-guard";
+import { describeSearchCoverage, searchFileContents } from "@/lib/engine/tools/search-files-walk";
 import { protectedProfilePathReason } from "@/lib/security/profile-file-guard";
 import {
   ensureCustomToolsTable,
@@ -1959,9 +1974,24 @@ function workspaceRelativePath(resolvedPath: string, runtime?: ToolRuntimeContex
   return path.relative(root, resolvedPath).replace(/\\/g, "/") || ".";
 }
 
+// Directory walks (list_files, find_files, search_files) check every entry. Resolving the
+// memory agent reads the agents table each time, about 20 ms, so a root search over a few
+// thousand files took close to a minute. The agent does not change within one runtime, so it
+// is resolved once per runtime; the path check itself still runs for every entry.
+const memoryAgentIdByRuntime = new WeakMap<ToolRuntimeContext, { requested: unknown; resolved: string }>();
+
+function memoryAgentIdForRuntime(runtime?: ToolRuntimeContext): string {
+  if (!runtime) return resolveMemoryAgentId(undefined);
+  const cached = memoryAgentIdByRuntime.get(runtime);
+  if (cached && cached.requested === runtime.agentId) return cached.resolved;
+  const resolved = resolveMemoryAgentId(runtime.agentId);
+  memoryAgentIdByRuntime.set(runtime, { requested: runtime.agentId, resolved });
+  return resolved;
+}
+
 function protectedMemoryFileToolReason(resolvedPath: string, runtime?: ToolRuntimeContext): string | null {
   return protectedMemoryPathReason(resolvedPath, {
-    agentId: resolveMemoryAgentId(runtime?.agentId),
+    agentId: memoryAgentIdForRuntime(runtime),
     workspacePath: runtime?.workspacePath ?? null,
   });
 }
@@ -2007,48 +2037,134 @@ function evaluateSensitivePathDecision(
   return { kind: "block", reason };
 }
 
-/** Read tool output limits from app_config (falls back to sane defaults on any error) */
-function loadAgentConfig(): { toolOutputLimit: number; toolTurnAggregateLimit: number } {
+const DEFAULT_TOOL_OUTPUT_LIMIT = 8000;
+const LARGE_CONTEXT_WINDOW = 150_000;
+const LARGE_CONTEXT_TOOL_OUTPUT_LIMIT = 16_000;
+const VERY_LARGE_CONTEXT_WINDOW = 500_000;
+const VERY_LARGE_CONTEXT_TOOL_OUTPUT_LIMIT = 32_000;
+
+/** What the tool call now running may show the model, and whose spill folder its output belongs to. */
+export type ToolOutputScope = { limit: number; toolName: string; agentId: string };
+
+const toolOutputScope = new AsyncLocalStorage<ToolOutputScope>();
+
+/**
+ * Run `fn` with the output bound for one tool call and the identity of its
+ * caller. Bounding done inside a tool body then knows which tool and agent the
+ * output belongs to, without every call site passing them along.
+ */
+export function runWithToolOutputScope<T>(scope: ToolOutputScope, fn: () => T): T {
+  return toolOutputScope.run(scope, fn);
+}
+
+function readConfiguredToolOutputLimit(): number {
   try {
     const db = getSqlite();
     const row = db
       .prepare("SELECT tool_output_limit FROM app_config WHERE id = 'default'")
       .get() as { tool_output_limit: number | null } | undefined;
-    const toolOutputLimit = row?.tool_output_limit ?? 8000;
-    return {
-      toolOutputLimit,
-      toolTurnAggregateLimit: Math.max(toolOutputLimit * 2, 16000),
-    };
+    return row?.tool_output_limit ?? DEFAULT_TOOL_OUTPUT_LIMIT;
   } catch {
-    return { toolOutputLimit: 8000, toolTurnAggregateLimit: 16000 };
+    return DEFAULT_TOOL_OUTPUT_LIMIT;
   }
 }
 
-/** Truncate tool result to keep token count reasonable */
-export function truncateToolResult(result: string, maxChars?: number, toolName?: string): string {
-  const limit = maxChars ?? loadAgentConfig().toolOutputLimit;
+/**
+ * How much tool output one call and one batch may show the model. An operator's
+ * own setting always wins. At the default, large-context models get more inline:
+ * a narrow window there only forces extra read rounds, each a full model request.
+ */
+export function resolveToolOutputBudget(modelId?: string | null): { perTool: number; aggregate: number } {
+  const configured = readConfiguredToolOutputLimit();
+  let perTool = configured;
+  if (configured === DEFAULT_TOOL_OUTPUT_LIMIT && modelId) {
+    const contextWindow = getModelContextWindow(modelId) ?? 0;
+    if (contextWindow >= VERY_LARGE_CONTEXT_WINDOW) perTool = VERY_LARGE_CONTEXT_TOOL_OUTPUT_LIMIT;
+    else if (contextWindow >= LARGE_CONTEXT_WINDOW) perTool = LARGE_CONTEXT_TOOL_OUTPUT_LIMIT;
+  }
+  return { perTool, aggregate: Math.max(perTool * 2, 16000) };
+}
+
+function activeToolOutputLimit(): number {
+  return toolOutputScope.getStore()?.limit ?? readConfiguredToolOutputLimit();
+}
+
+/** The agent whose spill folder a tool call's output belongs to. It identifies agents the way memory scope does. */
+export function resolveSpillOwner(agentId?: string | null): string {
+  try {
+    return resolveMemoryAgentId(agentId);
+  } catch {
+    return "default";
+  }
+}
+
+function spillOwnerForRuntime(runtime?: ToolRuntimeContext): string {
+  return resolveSpillOwner(runtime?.agentId);
+}
+
+/**
+ * The notice for a result that is being bounded for the first time. The complete
+ * output is stored only when both the tool and its owner are known and the tool
+ * is allowed to store; otherwise the notice says honestly that nothing was kept.
+ */
+function noticeForUnboundedResult(result: string, tool: string | undefined, agentId: string | undefined): string {
+  let reason: TruncationNoticeReason;
+  let storedPath: string | null = null;
+  if (!tool || !agentId) reason = "unstored";
+  else if (isSelfBoundedTool(tool)) reason = "narrow-read";
+  else if (!isSpillableTool(tool)) reason = "private";
+  else {
+    storedPath = spillToolOutput(tool, result, agentId);
+    reason = storedPath ? "stored" : "failed";
+  }
+  return buildTruncationNotice({ totalChars: result.length, reason, storedPath });
+}
+
+/**
+ * Keep a tool result within budget without losing what matters. Failures usually
+ * print last, so the end of the output stays visible, and where the tool may
+ * store its output the complete text goes to the caller's own spill folder. The
+ * notice reports the original size even after further bounding, so the model is
+ * never told less was hidden than was.
+ *
+ * Without a tool name and an owner, from an argument or the active scope, nothing
+ * is stored: a stored file must always belong to someone.
+ */
+export function truncateToolResult(result: string, maxChars?: number, toolName?: string, owner?: string): string {
+  const scope = toolOutputScope.getStore();
+  const limit = maxChars ?? scope?.limit ?? readConfiguredToolOutputLimit();
   if (result.length <= limit) return result;
 
-  if (toolName) {
-    try {
-      const { storeToolOutput } = require("../tool-result-storage") as typeof import("../tool-result-storage");
-      const stored = storeToolOutput(toolName, result, `tool-${Date.now()}`);
-      if (stored.passthrough) {
-        return stored.text;
-      }
-      if (stored.persisted) {
-        return stored.text + `\n\n[Full output (${stored.originalSize} chars) saved to ${stored.persistedPath}. Use read_file to retrieve it.]`;
-      }
-    } catch { /* fall through to truncation */ }
+  let head = result;
+  let tail = result;
+  let notice: string;
+  const existing = findTruncationNotice(result);
+  if (existing) {
+    notice = result.slice(existing.start, existing.end);
+    head = result.slice(0, existing.start);
+    tail = result.slice(existing.end);
+  } else {
+    notice = noticeForUnboundedResult(result, toolName ?? scope?.toolName, owner ?? scope?.agentId);
   }
 
-  const kept = result.slice(0, limit);
-  return `${kept}\n\n[... output truncated — ${result.length} chars total, showing first ${limit}]`;
+  const available = Math.max(0, limit - notice.length);
+  const headChars = Math.ceil(available * 0.6);
+  const tailChars = available - headChars;
+  return `${head.slice(0, headChars)}${notice}${tailChars > 0 ? tail.slice(-tailChars) : ""}`;
 }
 
-/** Keep a whole turn's combined tool output bounded without dropping any tool call entirely. */
-export function enforceAggregateToolResultBudget(results: string[], maxChars?: number): string[] {
-  const limit = maxChars ?? loadAgentConfig().toolTurnAggregateLimit;
+/**
+ * Keep a whole turn's combined tool output bounded without dropping any tool call
+ * entirely. `context` names the tool behind each result and the calling agent, so
+ * a result shortened here is stored, or deliberately not stored, by the same
+ * rules as one shortened inside its own tool call.
+ */
+export function enforceAggregateToolResultBudget(
+  results: string[],
+  maxChars?: number,
+  context?: { toolNames?: ReadonlyArray<string | undefined>; agentId?: string },
+): string[] {
+  const limit = maxChars ?? resolveToolOutputBudget().aggregate;
   if (!Number.isFinite(limit) || limit <= 0 || results.length === 0) return results;
   const total = results.reduce((sum, result) => sum + result.length, 0);
   if (total <= limit) return results;
@@ -2057,16 +2173,16 @@ export function enforceAggregateToolResultBudget(results: string[], maxChars?: n
   return results.map((result, index) => {
     const remainingItems = Math.max(1, results.length - index);
     const share = Math.max(240, Math.floor(remaining / remainingItems));
-    const budgeted = truncateToolResult(result, share);
+    const budgeted = truncateToolResult(result, share, context?.toolNames?.[index], context?.agentId);
     remaining = Math.max(0, remaining - budgeted.length);
     return budgeted;
   });
 }
 
-/** Append an audit log entry to data/tool-audit.jsonl */
+/** Append an audit log entry to data/tool-audit.jsonl, or to TOOL_AUDIT_PATH when it is set. */
 function auditLog(entry: Record<string, unknown>): void {
   try {
-    const auditPath = path.resolve("data", "tool-audit.jsonl");
+    const auditPath = path.resolve(process.env.TOOL_AUDIT_PATH || path.join("data", "tool-audit.jsonl"));
     fs.mkdirSync(path.dirname(auditPath), { recursive: true });
     fs.appendFileSync(auditPath, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + "\n");
   } catch { /* non-fatal */ }
@@ -2080,6 +2196,10 @@ async function executeToolInternal(
   runtimeContext?: ToolRuntimeContext,
   policy?: ToolExecutionPolicy,
 ): Promise<string> {
+  // Stop applies to tools too: once a turn is stopped, no further tool starts.
+  if (getTurnAbortSignal()?.aborted) {
+    throw new TurnCancelledError(`The turn was stopped before ${name} ran.`);
+  }
   const runtime = runtimeContext ?? {};
   const resolvedPolicy = normalizeToolExecutionPolicy(policy);
   log.info("Executing tool", { name, args });
@@ -2189,11 +2309,13 @@ async function executeToolInternal(
       const env = buildScrubbedEnv();
 
       if (background) {
+        const backgroundShell = buildShellInvocation(safeCommand);
         const job = spawnBackgroundJob({
           toolName: "bash_exec",
           commandPreview: command,
-          spawnCommand: process.platform === "win32" ? "cmd.exe" : "bash",
-          spawnArgs: process.platform === "win32" ? ["/d", "/s", "/c", command] : ["-c", safeCommand],
+          spawnCommand: backgroundShell.bin,
+          spawnArgs: backgroundShell.args,
+          spawnOptions: backgroundShell.options,
           cwd,
           env,
           sessionId: runtime.channelSessionId ?? null,
@@ -2239,11 +2361,15 @@ async function executeToolInternal(
     // ── read_file ─────────────────────────────────────────────────────────────
     if (name === "read_file") {
       const filePath = resolveWorkspacePath(String(args.path ?? ""), runtime);
-      const wsErr = validateWorkspacePath(filePath, runtime);
+      // Output this app stored after bounding one of this agent's own tool results is
+      // readable from any workspace, and in current-state mode, because the
+      // truncation notice points the model straight at it. No other file gets this.
+      const ownSpilledOutput = isSpilledToolResultPath(filePath, spillOwnerForRuntime(runtime));
+      const wsErr = ownSpilledOutput ? null : validateWorkspacePath(filePath, runtime);
       if (wsErr) return wsErr;
       const memoryErr = protectedMemoryFileToolReason(filePath, runtime);
       if (memoryErr) return `Error: ${memoryErr}`;
-      const currentStateBlock = currentStateEvidenceBlock("read_file", filePath, runtime);
+      const currentStateBlock = ownSpilledOutput ? null : currentStateEvidenceBlock("read_file", filePath, runtime);
       if (currentStateBlock) return currentStateBlock;
       const sensitiveDecision = evaluateSensitivePathDecision(
         getSensitivePathMatch(filePath),
@@ -2261,21 +2387,36 @@ async function executeToolInternal(
         content = content.split("\n").filter((line) => !/\bstatus=(?:replaced|deleted)\b/.test(line)).join("\n");
       }
       const contentLines = content.split("\n");
-      const requestedStart = Math.max(1, Number(args.startLine) || 1);
-      const requestedEnd = Math.min(contentLines.length, Math.max(requestedStart, Number(args.endLine) || contentLines.length));
-      const hasRequestedRange = args.startLine !== undefined || args.endLine !== undefined;
-      if (hasRequestedRange) {
-        content = contentLines
-          .slice(requestedStart - 1, requestedEnd)
-          .map((line, index) => `${requestedStart + index}| ${line}`)
-          .join("\n");
-      }
-      const truncated = truncateToolResult(content);
-      const lineCount = truncated.split("\n").length;
+      // A trailing newline ends the last line; it does not start another one.
+      if (contentLines.length > 1 && contentLines[contentLines.length - 1] === "") contentLines.pop();
+      const totalLines = contentLines.length;
       const relativeBase = getWorkspaceRoot(runtime) || process.cwd();
       const relativePath = path.relative(relativeBase, filePath).replace(/\\/g, "/");
-      const rangeLabel = hasRequestedRange ? ` lines ${requestedStart}-${requestedEnd}` : "";
-      return truncated + `\n\n[read_file: ${relativePath}${rangeLabel} — ${lineCount} lines read. Cite as ${relativePath}:line_number.]`;
+      const requestedStart = Math.max(1, Number(args.startLine) || 1);
+      if (requestedStart > totalLines) {
+        return `Error: startLine ${requestedStart} is past the end of ${relativePath}, which has ${totalLines} line${totalLines === 1 ? "" : "s"}. Use a startLine from 1 to ${totalLines}.`;
+      }
+      const requestedEnd = Math.min(totalLines, Math.max(requestedStart, Number(args.endLine) || totalLines));
+
+      // Number every line so a citation comes from the output, not from counting,
+      // and stop on a line boundary so the model knows exactly where to continue.
+      const limit = activeToolOutputLimit();
+      const numbered: string[] = [];
+      let usedChars = 0;
+      let lastShownLine = requestedStart - 1;
+      for (let lineNumber = requestedStart; lineNumber <= requestedEnd; lineNumber += 1) {
+        const line = `${lineNumber}| ${contentLines[lineNumber - 1] ?? ""}`;
+        if (numbered.length > 0 && usedChars + line.length + 1 > limit) break;
+        // A single line longer than the whole budget (minified code, data) is cut.
+        numbered.push(line.length > limit ? `${line.slice(0, limit)} ...[line cut at ${limit} chars]` : line);
+        usedChars += Math.min(line.length, limit) + 1;
+        lastShownLine = lineNumber;
+      }
+
+      const continuation = lastShownLine < requestedEnd
+        ? ` ${requestedEnd - lastShownLine} more lines; call read_file with startLine=${lastShownLine + 1} to continue.`
+        : "";
+      return `${numbered.join("\n")}\n\n[read_file: ${relativePath} lines ${requestedStart}-${lastShownLine} of ${totalLines}.${continuation} Cite as ${relativePath}:line_number.]`;
     }
 
     // ── write_file ────────────────────────────────────────────────────────────
@@ -4098,6 +4239,8 @@ async function executeToolInternal(
       );
       const recursive = requestedRecursive && !rootRecursiveDowngraded;
       let skippedCurrentStateArtifacts = 0;
+      // Resolved once per call, then a cheap comparison per entry.
+      const isSensitiveEntry = createSensitiveEntryGuard();
 
       function listDir(dir: string, depth: number): string[] {
         const lines: string[] = [];
@@ -4105,7 +4248,7 @@ async function executeToolInternal(
           const entries = fs.readdirSync(dir, { withFileTypes: true });
           for (const entry of entries) {
             const fullPath = path.join(dir, entry.name);
-            if (protectedMemoryFileToolReason(fullPath, runtime)) {
+            if (protectedMemoryFileToolReason(fullPath, runtime) || isSensitiveEntry(fullPath)) {
               continue;
             }
             if (isNonAuthoritativeCurrentStatePath(fullPath, runtime)) {
@@ -4150,7 +4293,9 @@ async function executeToolInternal(
 
     // ── find_files ────────────────────────────────────────────────────────────
     if (name === "find_files") {
-      const searchDir = resolveWorkspacePath(String(args.directory ?? "."), runtime);
+      // The schema names the folder `directory`, but the sibling file tools call it `path`; a scope
+      // given under that name used to be ignored, so the walk started from the workspace root.
+      const searchDir = resolveWorkspacePath(String(args.directory ?? args.path ?? "."), runtime);
       const wsErr = validateWorkspacePath(searchDir, runtime);
       if (wsErr) return wsErr;
       const memoryErr = protectedMemoryFileToolReason(searchDir, runtime);
@@ -4160,14 +4305,52 @@ async function executeToolInternal(
       const pattern = String(args.pattern ?? "*");
       const maxResults = Math.min(Number(args.max_results) || 50, 200);
 
-      // Convert glob-like pattern to regex
-      const regexStr = pattern
-        .replace(/[.+^${}()|[\]\\]/g, "\\$&")  // escape regex special chars (except * ?)
-        .replace(/\*/g, ".*")
-        .replace(/\?/g, ".");
+      // A bare name pattern ("*.ts", "config.*") is matched against each file name. A pattern that
+      // contains a path separator ("src/**/route.ts") can never match a bare name, so it is matched
+      // against the path relative to the searched folder or to the workspace root.
+      const pathStylePattern = /[\\/]/.test(pattern);
+      const escapeGlobChar = (value: string) => value.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      let regexStr: string;
+      if (pathStylePattern) {
+        const glob = pattern.replace(/\\/g, "/").replace(/^\.\//, "");
+        let source = "";
+        for (let index = 0; index < glob.length; index += 1) {
+          const char = glob[index];
+          if (char === "*" && glob[index + 1] === "*") {
+            index += 1;
+            if (glob[index + 1] === "/") {
+              index += 1;
+              source += "(?:.*/)?"; // "**/" spans zero or more folders
+            } else {
+              source += ".*";
+            }
+          } else if (char === "*") {
+            source += "[^/]*";
+          } else if (char === "?") {
+            source += "[^/]";
+          } else {
+            source += escapeGlobChar(char);
+          }
+        }
+        regexStr = source;
+      } else {
+        // Convert glob-like pattern to regex
+        regexStr = pattern
+          .replace(/[.+^${}()|[\]\\]/g, "\\$&")  // escape regex special chars (except * ?)
+          .replace(/\*/g, ".*")
+          .replace(/\?/g, ".");
+      }
       const regex = new RegExp(`^${regexStr}$`, "i");
+      const findWorkspaceRoot = resolveWorkspacePath(".", runtime);
+      const matchesFindPattern = (entryName: string, fullPath: string): boolean => {
+        if (!pathStylePattern) return regex.test(entryName);
+        const fromSearchDir = path.relative(searchDir, fullPath).replace(/\\/g, "/");
+        const fromWorkspaceRoot = path.relative(findWorkspaceRoot, fullPath).replace(/\\/g, "/");
+        return regex.test(fromSearchDir) || regex.test(fromWorkspaceRoot);
+      };
 
       const results: string[] = [];
+      const isSensitiveEntry = createSensitiveEntryGuard();
 
       function walkDir(dir: string) {
         if (results.length >= maxResults) return;
@@ -4176,7 +4359,7 @@ async function executeToolInternal(
           for (const entry of entries) {
             if (results.length >= maxResults) break;
             const fullPath = path.join(dir, entry.name);
-            if (protectedMemoryFileToolReason(fullPath, runtime)) {
+            if (protectedMemoryFileToolReason(fullPath, runtime) || isSensitiveEntry(fullPath)) {
               continue;
             }
             if (entry.isDirectory()) {
@@ -4184,7 +4367,7 @@ async function executeToolInternal(
               if (!["node_modules", ".git", ".next", "dist", "build"].includes(entry.name) && !isNonAuthoritativeCurrentStatePath(fullPath, runtime)) {
                 walkDir(fullPath);
               }
-            } else if (regex.test(entry.name) && !isNonAuthoritativeCurrentStatePath(fullPath, runtime)) {
+            } else if (matchesFindPattern(entry.name, fullPath) && !isNonAuthoritativeCurrentStatePath(fullPath, runtime)) {
               results.push(runtime.evidenceMode === "current_state" ? workspaceRelativePath(fullPath, runtime) : fullPath);
             }
           }
@@ -4202,7 +4385,10 @@ async function executeToolInternal(
       const pattern = String(args.pattern ?? "");
       if (!pattern) return "Error: 'pattern' is required";
       const searchPath = String(args.path ?? "");
-      const maxResults = Math.min(Number(args.maxResults || 20), 50);
+      // A value that is not a positive number (for example "all" or "0") falls back to the default
+      // instead of producing NaN, which never stops the walk, or 0, which finds nothing.
+      const requestedMax = Number(args.maxResults);
+      const maxResults = Number.isFinite(requestedMax) && requestedMax >= 1 ? Math.min(Math.floor(requestedMax), 50) : 20;
 
       const baseDir = searchPath
         ? resolveWorkspacePath(searchPath, runtime)
@@ -4217,64 +4403,34 @@ async function executeToolInternal(
       const currentStateBlock = currentStateEvidenceBlock("search_files", baseDir, runtime);
       if (currentStateBlock) return currentStateBlock;
 
-      const results: string[] = [];
-      let skippedCurrentStateArtifacts = 0;
-
-      function searchDir(dir: string, depth: number) {
-        if (depth > 5 || results.length >= maxResults) return;
-        try {
-          const entries = fs.readdirSync(dir, { withFileTypes: true });
-          for (const entry of entries) {
-            if (results.length >= maxResults) return;
-            const name = entry.name;
-            if (
-              name.startsWith(".") ||
-              name === "node_modules" ||
-              name === ".next" ||
-              name === ".git" ||
-              name === "data" ||
-              (searchingWorkspaceRoot && ["docs", "dist", "build", "coverage", "logs", "public", "screenshots", "screenshot", "fixtures"].includes(name))
-            ) continue;
-            const fullPath = path.join(dir, name);
-            if (protectedMemoryFileToolReason(fullPath, runtime)) {
-              continue;
-            }
-            if (isNonAuthoritativeCurrentStatePath(fullPath, runtime)) {
-              skippedCurrentStateArtifacts++;
-              continue;
-            }
-            if (entry.isDirectory() && depth < 3) {
-              searchDir(fullPath, depth + 1);
-            } else if (entry.isFile() && /\.(ts|tsx|js|jsx|json|md|css|mjs|cjs|yaml|yml|txt|html|py)$/.test(name)) {
-              try {
-                const content = fs.readFileSync(fullPath, "utf-8");
-                const lines = content.split("\n");
-                const regex = new RegExp(pattern, "gi");
-                lines.forEach((line, i) => {
-                  if (results.length >= maxResults) return;
-                  if (regex.test(line)) {
-                    const relPath = runtime.evidenceMode === "current_state"
-                      ? workspaceRelativePath(fullPath, runtime)
-                      : path.relative(baseDir, fullPath);
-                    results.push(`${relPath}:${i + 1}: ${line.trim().slice(0, 120)}`);
-                  }
-                });
-              } catch { /* skip unreadable files */ }
-            }
-          }
-        } catch { /* skip inaccessible dirs */ }
-      }
-
-      searchDir(baseDir, 0);
-      const note = skippedCurrentStateArtifacts > 0
-        ? `\n[current-state evidence mode: skipped ${skippedCurrentStateArtifacts} non-authoritative artifact/doc/generated path(s)]`
+      const isSensitiveEntry = createSensitiveEntryGuard();
+      const outcome = searchFileContents({
+        baseDir,
+        pattern,
+        maxResults,
+        searchingWorkspaceRoot,
+        classifyEntry: (fullPath) => {
+          if (protectedMemoryFileToolReason(fullPath, runtime) || isSensitiveEntry(fullPath)) return "hidden";
+          if (isNonAuthoritativeCurrentStatePath(fullPath, runtime)) return "non_authoritative";
+          return "searchable";
+        },
+        // Report paths from the workspace root, not the searched folder, so a result can be
+        // passed straight to read_file: searching under "src" must not return "app/...".
+        formatPath: (fullPath) => runtime.evidenceMode === "current_state"
+          ? workspaceRelativePath(fullPath, runtime)
+          : path.relative(workspaceRoot, fullPath).replace(/\\/g, "/"),
+      });
+      const results = outcome.results;
+      const note = outcome.skippedNonAuthoritative > 0
+        ? `\n[current-state evidence mode: skipped ${outcome.skippedNonAuthoritative} non-authoritative artifact/doc/generated path(s)]`
         : "";
       const scopeNote = searchingWorkspaceRoot
         ? "\n[root search excluded generated assets, logs, screenshots, fixtures, and historical docs; search a specific excluded directory explicitly when it is relevant]"
         : "";
+      const coverageNote = describeSearchCoverage(outcome, pattern);
       return results.length > 0
-        ? `Found ${results.length} match(es):\n${results.join("\n")}${note}${scopeNote}`
-        : `No matches for "${pattern}" found.${note}${scopeNote}`;
+        ? `Found ${results.length} match(es):\n${results.join("\n")}${note}${scopeNote}${coverageNote}`
+        : `No matches for "${pattern}" found.${note}${scopeNote}${coverageNote}`;
     }
 
     // ── system_info ───────────────────────────────────────────────────────────
@@ -4693,8 +4849,8 @@ async function executeToolInternal(
           whatsapp: getWhatsAppStatus(),
           slack: {
             ...getSlackStatus(),
-            botTokenPresent: Boolean(String(process.env.SLACK_BOT_TOKEN ?? "").trim()),
-            appTokenPresent: Boolean(String(process.env.SLACK_APP_TOKEN ?? "").trim()),
+            botTokenPresent: Boolean(resolveChannelCredential("SLACK_BOT_TOKEN")),
+            appTokenPresent: Boolean(resolveChannelCredential("SLACK_APP_TOKEN")),
           },
           bluebubbles: getBlueBubblesStatus(),
           teams: getTeamsStatus(),
@@ -5346,7 +5502,12 @@ async function executeToolInternal(
     // ── web_extract (Part 3) — structured multi-URL content extraction ──
     if (name === "web_extract") {
       const urls = Array.isArray(args.urls) ? args.urls.slice(0, 5).map(String) : [String(args.urls || "")];
-      if (urls.length === 0 || !urls[0]) return JSON.stringify({ success: false, error: "No valid URLs provided." });
+      if (urls.length === 0 || !urls[0]) {
+        return JSON.stringify({
+          success: false,
+          error: "No valid URLs provided. Pass the page URLs to read in `urls`, for example the result URLs from a web_search that has already returned.",
+        });
+      }
       const maxCharsPerUrl = Math.min(Number(args.max_chars_per_url) || 5000, 50000);
       const format = String(args.format || "text");
       const results: Array<Record<string, unknown>> = [];
@@ -6828,9 +6989,9 @@ Write-Output "Screenshot saved"
       let benchExitCode: number | string = 0;
       let benchCrashed = false;
       try {
-        const r = await execFileAsync(process.platform === "win32" ? "cmd.exe" : "bash",
-          process.platform === "win32" ? ["/d", "/s", "/c", benchmarkCmd] : ["-c", benchmarkCmd],
-          { cwd: workDir, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, env });
+        const benchmarkShell = buildShellInvocation(benchmarkCmd);
+        const r = await execFileAsync(benchmarkShell.bin, benchmarkShell.args,
+          { cwd: workDir, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, env, ...benchmarkShell.options });
         benchStdout = r.stdout;
         benchStderr = r.stderr ?? "";
       } catch (err) {
@@ -6859,9 +7020,9 @@ Write-Output "Screenshot saved"
       let checksPassed = true;
       if (session.checksCmd && !benchCrashed) {
         try {
-          await execFileAsync(process.platform === "win32" ? "cmd.exe" : "bash",
-            process.platform === "win32" ? ["/d", "/s", "/c", session.checksCmd] : ["-c", session.checksCmd],
-            { cwd: workDir, timeout: Math.min(60000, timeoutMs), maxBuffer: 1024 * 1024, env });
+          const checksShell = buildShellInvocation(session.checksCmd);
+          await execFileAsync(checksShell.bin, checksShell.args,
+            { cwd: workDir, timeout: Math.min(60000, timeoutMs), maxBuffer: 1024 * 1024, env, ...checksShell.options });
           checksResult = "passed";
         } catch {
           checksResult = "failed";
@@ -7501,9 +7662,10 @@ export async function executeTool(
   const runtime = runtimeContext ?? {};
   const resolvedPolicy = normalizeToolExecutionPolicy(policy);
   const startedAt = Date.now();
+  // Hooks are third-party scripts: they get the arguments with secrets scrubbed, never the raw ones.
   const hookPayload = {
     tool: name,
-    args,
+    args: redactSecretsDeep(args),
     metadata: inferToolMetadata(name),
     sessionId: runtime.channelSessionId ?? runtime.toolRuntimeSessionId ?? null,
     agentId: runtime.agentId ?? null,
@@ -7542,13 +7704,20 @@ export async function executeTool(
   }
 
   try {
-    const result = await executeToolInternal(name, args, runtime, resolvedPolicy);
-    const boundedResult = truncateToolResult(result, undefined, name);
+    const { perTool } = resolveToolOutputBudget(runtime?.modelId);
+    const boundedResult = await runWithToolOutputScope(
+      { limit: perTool, toolName: name, agentId: spillOwnerForRuntime(runtime) },
+      async () => {
+        const result = await executeToolInternal(name, args, runtime, resolvedPolicy);
+        // read_file already bounds itself by whole lines and says where to continue.
+        return isSelfBoundedTool(name) ? result : truncateToolResult(result, perTool, name);
+      },
+    );
     const durationMs = Date.now() - startedAt;
     void runHooks("after_tool_call", {
       ...hookPayload,
       durationMs,
-      resultPreview: truncateToolResult(boundedResult).slice(0, 1000),
+      resultPreview: redactSecretsDeep(boundedResult.slice(0, 1000)),
     });
     void runHooks("tool_result_persist", {
       ...hookPayload,
@@ -7916,7 +8085,7 @@ export async function resolvePendingApproval(params: {
       name: pending.name,
       mode: pending.mode,
       reasons: pending.reasons,
-      args: pending.args,
+      args: redactSecretsDeep(pending.args),
     });
     return { success: true, status: "approved_executed", result };
   } catch (err) {
@@ -7990,7 +8159,7 @@ function queuePendingApproval(params: {
     name: pending.name,
     mode: pending.mode,
     reasons: pending.reasons,
-    args: pending.args,
+    args: redactSecretsDeep(pending.args),
   });
   return pending;
 }

@@ -93,7 +93,7 @@ const ONLINE_PROVIDER_CHOICES: ProviderChoice[] = [
     label: "DeepSeek Direct",
     hint: "Fast, capable, and low-cost direct API access.",
     badge: "Easiest hosted",
-    modelId: "deepseek-v4-flash",
+    modelId: "deepseek-flash",
     fastMode: true,
     featured: true,
   },
@@ -247,7 +247,7 @@ export default function OnboardingPage() {
   const router = useRouter();
   const [mode, setMode] = useState<SetupMode>("online");
   const [provider, setProvider] = useState<ModelProvider>(DEFAULT_PROVIDER);
-  const [modelId, setModelId] = useState("deepseek-v4-flash");
+  const [modelId, setModelId] = useState("deepseek-flash");
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [fastMode, setFastMode] = useState(true);

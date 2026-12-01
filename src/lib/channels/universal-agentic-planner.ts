@@ -2,6 +2,7 @@ import type { ModelProvider } from "@/types/model";
 import { callModel } from "@/lib/agents/multi-provider";
 import { isRepoCriterionAuditRequest } from "@/lib/channels/repo-audit-discipline";
 import { isReadOnlyWorkflowInventoryReview } from "@/lib/channels/workflow-readonly-review";
+import { asksForOfficialSourcesOnly } from "@/lib/channels/source-scope";
 
 export type UniversalEvidenceKind =
   | "repo"
@@ -309,13 +310,17 @@ export function buildFallbackUniversalPlan(message: string): UniversalInvestigat
     /\b(?:this\s+app|this\s+project|codebase|capabilit|tool|provider|runtime|feature|image|video|voice|stt|transcript|slack|teams|discord|email)\b/i.test(message);
 
   if (likelyWebResearch && !likelyRepo) {
+    // A request limited to official documentation gets no community/field-report dimension.
+    const officialOnly = asksForOfficialSourcesOnly(message);
     return {
       taskSummary: message.slice(0, 240),
       assumptions: ["Treat this as an external evidence-gathering task and separate source categories rather than filling gaps from memory."],
       sideEffectBoundary: "Keep actions read-only; only gather public evidence and synthesize it.",
       finalAnswerCriteria: [
         "Answer the user's actual research question directly.",
-        "Separate official documentation, model/runtime documentation, and community or third-party reports when requested or relevant.",
+        officialOnly
+          ? "Use official documentation only; where it does not cover a requested point, say so and label your own reasoning as inference."
+          : "Separate official documentation, model/runtime documentation, and community or third-party reports when requested or relevant.",
         "Cite sources for major external claims.",
         "State weak or missing source categories plainly.",
         "Preserve concrete setup details, risks, and tradeoffs found in evidence.",
@@ -339,7 +344,7 @@ export function buildFallbackUniversalPlan(message: string): UniversalInvestigat
           doneCriteria: "The answer includes concrete constraints and setup details from relevant documentation or labels them missing.",
           priority: "required",
         },
-        {
+        ...(officialOnly ? [] : [{
           id: "community_or_field_reports",
           question: "What non-official reports, issues, or community evidence confirm risks, failures, or real-world feasibility?",
           whyItMatters: "Community reports surface practical failures and caveats that official docs often omit.",
@@ -347,7 +352,7 @@ export function buildFallbackUniversalPlan(message: string): UniversalInvestigat
           suggestedTools: ["web_search", "web_extract", "fetch_url"],
           doneCriteria: "Non-official evidence is summarized separately from confirmed official facts, or the missing category is stated.",
           priority: "useful",
-        },
+        }] as UniversalInvestigationDimension[]),
         {
           id: "missing_evidence",
           question: "Which requested source categories or concrete facts remain weak or unverified?",

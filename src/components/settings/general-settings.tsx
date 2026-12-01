@@ -539,7 +539,7 @@ export function GeneralSettings() {
             className="mt-1"
           />
           <p className="text-xs text-muted-foreground mt-1">
-            Max characters returned per tool call. Default: 8000. Raise for larger file/HTTP responses.
+            Max characters returned per tool call. Default: 8000. While it is left at 8000, models with a very large context window (150K tokens or more) automatically get a larger limit, so they need fewer reads. Set any other value to use exactly that limit for every model. When a result is cut, the end is kept and the full output is saved so the agent can read the rest.
           </p>
         </div>
 

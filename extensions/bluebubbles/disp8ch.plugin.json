@@ -2,6 +2,7 @@
   "id": "bluebubbles",
   "name": "BlueBubbles",
   "description": "BlueBubbles iMessage bridge delivery, polling, and operator guidance for Apple-device messaging flows.",
+  "keywords": ["bluebubbles", "imessage"],
   "skills": ["./skills"],
   "configSchema": {
     "type": "object",

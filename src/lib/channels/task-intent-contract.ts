@@ -92,10 +92,15 @@ export function hasExternalResearchRequest(message: string): boolean {
   );
 }
 
+const EXTERNAL_PLAN_TARGET =
+  /\b(?:to|for|in|into|on)\s+(?:a|an)\s+(?:[\w-]+\s+){0,4}(?:app|apps|application|portal|site|website|web\s*site|service|platform|product|system|tool|dashboard|store|shop|marketplace|backend|frontend|api|crm|erp|cms|extension|game)\b/i;
+
 export function hasRepoEvidenceRequest(message: string): boolean {
   const text = String(message || "").trim();
+  // A plan for "a small HR portal" or "an internal booking service" is about some other product: an
+  // indefinite article before the target, and no reference to this app, repo or codebase.
   const genericExternalPlanTarget =
-    /\b(?:to|for|in)\s+(?:a|an)\s+(?:(?:small|sample|hypothetical|generic|example)\s+)?(?:saas|web|mobile|admin|internal|consumer|business|product)\s+(?:admin\s+)?app\b/i.test(text) &&
+    EXTERNAL_PLAN_TARGET.test(text) &&
     !/\b(?:this|our|current|existing)\s+(?:app|repo|repository|codebase|workspace|project)\b/i.test(text);
   return (
     hasLocalContextAllowance(text) ||
@@ -104,7 +109,8 @@ export function hasRepoEvidenceRequest(message: string): boolean {
     /\b(?:repo[-\s]?inspection|grounding|evidence\s+contract|quality\s+gate)\b[\s\S]{0,80}\b(?:enforced|implemented|checked|validated|codebase|repo|files?)\b/i.test(text) ||
     /\b(?:read|show|find)\b[\s\S]{0,60}\b(?:file|code|implementation|src\/)\b/i.test(text) ||
     (/\b(?:implementation\s+plan|fix\s+plan|upgrade\s+plan)\b/i.test(text) && !genericExternalPlanTarget) ||
-    /\b(?:files?\s+to\s+touch|code\s+review|audit)\b/i.test(text)
+    // "Audit" asks for an audit; "audit logging", "an audit trail" or "audit events" is a feature name.
+    /\b(?:files?\s+to\s+touch|code\s+review|audit(?!\s+(?:log|logs|logging|trail|trails|events?|records?|history)\b))\b/i.test(text)
   );
 }
 

@@ -10,6 +10,7 @@ import {
   normalizeMCPServerConfig,
 } from "./client";
 import { logger } from "@/lib/utils/logger";
+import { getSqlite } from "@/lib/db";
 
 const log = logger.child("mcp:registry");
 
@@ -20,6 +21,31 @@ const toolDiscoveryInflight = new Map<string, Promise<Awaited<ReturnType<MCPServ
 const toolDiscoveryGeneration = new Map<string, number>();
 let toolDiscoveryEpoch = 0;
 let mcpSyncQueue: Promise<void> = Promise.resolve();
+let mcpSyncHasRun = false;
+
+/** True once this process has synced MCP servers, i.e. it is the process that runs them. */
+export function hasMcpSyncRun(): boolean {
+  return mcpSyncHasRun;
+}
+
+/**
+ * For a server an extension manages, the agent must still have that extension on right now.
+ * The connection's allowed-agents list is refreshed on every sync; this check also covers the
+ * moment between an agent losing the extension and that sync finishing.
+ */
+function agentStillUsesExtension(config: MCPServerConfig, agentId: string): boolean {
+  if (config.source?.type !== "extension") return true;
+  if (!agentId) return false;
+  try {
+    const row = getSqlite().prepare("SELECT enabled_extensions FROM agents WHERE id = ?").get(agentId) as
+      | { enabled_extensions?: string | null }
+      | undefined;
+    const enabled = JSON.parse(row?.enabled_extensions || "[]") as unknown;
+    return Array.isArray(enabled) && enabled.map((entry) => String(entry)).includes(config.source.extensionId);
+  } catch {
+    return false;
+  }
+}
 const MCP_TOOL_CACHE_TTL_MS = 60_000;
 
 export function invalidateMCPToolCache(serverName?: string): void {
@@ -56,7 +82,22 @@ async function discoverToolsCached(serverName: string, conn: MCPServerConnection
 
 type MCPAccessContext = {
   agentId?: string;
+  /**
+   * The operator's settings view: list every server and its tools, whoever they are scoped
+   * to. Only for listing; calls and the access gate never use it.
+   */
+  operatorView?: boolean;
 };
+
+function canListServer(config: MCPServerConfig, context?: MCPAccessContext): boolean {
+  if (context?.operatorView) return true;
+  try {
+    assertServerAgentAccess(config, context);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 type MCPToolRecord = {
   name: string;
@@ -92,9 +133,12 @@ function getServerConfig(serverName: string): MCPServerConfig {
 }
 
 function assertServerAgentAccess(config: MCPServerConfig, context?: MCPAccessContext): void {
+  const agentId = String(context?.agentId || "").trim();
+  if (!agentStillUsesExtension(config, agentId)) {
+    throw new Error(`MCP server '${config.name}' is not allowed for agent '${agentId || "unknown"}'.`);
+  }
   const allowedAgents = config.allowedAgents || [];
   if (allowedAgents.length === 0) return;
-  const agentId = String(context?.agentId || "").trim();
   if (!agentId || !allowedAgents.includes(agentId)) {
     throw new Error(`MCP server '${config.name}' is not allowed for agent '${agentId || "unknown"}'.`);
   }
@@ -122,6 +166,15 @@ function getToolReadonly(config: MCPServerConfig, toolName: string): boolean | n
  * Syncs the active connections with the current database app_config.mcp_servers
  */
 async function syncMCPServersNow(): Promise<void> {
+  mcpSyncHasRun = true;
+  try {
+    // Servers that installed extensions declare are written into the same list first, so
+    // they are connected, scoped and approved exactly like any other server.
+    const { reconcileExtensionMcpServers } = await import("@/lib/extensions/mcp-bridge");
+    reconcileExtensionMcpServers();
+  } catch (err) {
+    log.warn("Extension MCP reconcile could not run", { error: String(err) });
+  }
   try {
     const { getSqlite } = await import("@/lib/db");
     const db = getSqlite();
@@ -225,6 +278,9 @@ export function evaluateMcpToolAccess(
     return { allowed: false, reason: "server-not-connected", approvalMode: "off", readonly: null };
   }
   const config = conn.config;
+  if (!agentStillUsesExtension(config, String(context?.agentId || "").trim())) {
+    return { allowed: false, reason: "agent-not-allowed", approvalMode: "off", readonly: null };
+  }
   const allowedAgents = config.allowedAgents || [];
   if (allowedAgents.length > 0) {
     const agentId = String(context?.agentId || "").trim();
@@ -286,7 +342,7 @@ export async function getMCPTools(context?: MCPAccessContext): Promise<MCPToolRe
   
   for (const [serverName, conn] of connections.entries()) {
     try {
-      assertServerAgentAccess(conn.config, context);
+      if (!canListServer(conn.config, context)) continue;
       const discoveryGeneration = toolDiscoveryGeneration.get(serverName) ?? 0;
       const discoveryEpoch = toolDiscoveryEpoch;
       const serverTools = await discoverToolsCached(serverName, conn);
@@ -340,14 +396,7 @@ export function getMCPServerStatuses(context?: MCPAccessContext): Array<{
   toolExcludeCount: number;
 }> {
   return Array.from(connections.values())
-    .filter((connection) => {
-      try {
-        assertServerAgentAccess(connection.config, context);
-        return true;
-      } catch {
-        return false;
-      }
-    })
+    .filter((connection) => canListServer(connection.config, context))
     .map(c => ({
       name: c.config.name,
       transport: c.config.transport,

@@ -1,10 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getAgentById, getDefaultAgent, pruneExtensionReferences } from "@/lib/agents/registry";
+import { getAgentById, getDefaultAgent, listAgentsFresh } from "@/lib/agents/registry";
 import { buildAgentSkillEntries } from "@/lib/extensions/registry";
 import { getExtensionRuntimeStatus, reloadExtensionRuntimeRegistry } from "@/lib/extensions/runtime";
-import { buildGlobalExtensionEntries, clearGlobalExtensionState, setGlobalExtensionConfig, setGlobalExtensionEnabled } from "@/lib/extensions/state";
-import { installExternalExtension, uninstallExternalExtension, updateExternalExtension } from "@/lib/extensions/installer";
+import { buildGlobalExtensionEntries, setGlobalExtensionConfig, setGlobalExtensionEnabled } from "@/lib/extensions/state";
+import { inspectExternalExtension } from "@/lib/extensions/installer";
+import {
+  applyExtensionServerChanges,
+  installExtension,
+  uninstallExtension,
+  updateExtension,
+} from "@/lib/extensions/lifecycle";
 import { requireOperatorAccess } from "@/lib/security/admin";
 
 export const dynamic = "force-dynamic";
@@ -19,15 +25,24 @@ const UpdateExtensionSchema = z
     message: "Provide globallyEnabled and/or config",
   });
 
+const InspectExtensionSchema = z.object({
+  action: z.literal("inspect"),
+  source: z.string().min(1),
+  ref: z.string().optional(),
+});
+
 const InstallExtensionSchema = z.object({
   action: z.literal("install"),
   source: z.string().min(1),
   ref: z.string().optional(),
+  /** The contentDigest from the inspect preview. Install refuses if the source changed since. */
+  expectedDigest: z.string().optional(),
 });
 
 const UpdateInstalledExtensionSchema = z.object({
   action: z.literal("update"),
   extensionId: z.string().min(1),
+  expectedDigest: z.string().optional(),
 });
 
 const UninstallExtensionSchema = z.object({
@@ -36,6 +51,7 @@ const UninstallExtensionSchema = z.object({
 });
 
 const ExtensionActionSchema = z.discriminatedUnion("action", [
+  InspectExtensionSchema,
   InstallExtensionSchema,
   UpdateInstalledExtensionSchema,
   UninstallExtensionSchema,
@@ -49,7 +65,15 @@ export async function GET(request: NextRequest) {
     const requestedAgentId = String(searchParams.get("agentId") || "").trim();
     const agent = requestedAgentId ? getAgentById(requestedAgentId) ?? getDefaultAgent() : getDefaultAgent();
     const runtime = await getExtensionRuntimeStatus();
-    const extensions = buildGlobalExtensionEntries(agent.enabledExtensions);
+    // How many agents use each extension, so turning one off for everyone can say so first.
+    const agentCounts = new Map<string, number>();
+    for (const entry of listAgentsFresh()) {
+      for (const extensionId of entry.enabledExtensions) agentCounts.set(extensionId, (agentCounts.get(extensionId) ?? 0) + 1);
+    }
+    const extensions = buildGlobalExtensionEntries(agent.enabledExtensions).map((entry) => ({
+      ...entry,
+      agentCount: agentCounts.get(entry.id) ?? 0,
+    }));
     const globallyEnabled = new Set(
       extensions.filter((entry) => entry.globallyEnabled).map((entry) => entry.id),
     );
@@ -84,6 +108,8 @@ export async function PATCH(request: NextRequest) {
       setGlobalExtensionConfig(parsed.extensionId, parsed.config);
     }
     await reloadExtensionRuntimeRegistry(parsed.globallyEnabled === false ? "disable" : "reload", parsed.extensionId);
+    // The global switch decides whether the extension's MCP servers may run.
+    await applyExtensionServerChanges();
     const runtime = await getExtensionRuntimeStatus();
     return NextResponse.json({
       success: true,
@@ -109,32 +135,29 @@ export async function POST(request: NextRequest) {
     if (denied) return denied;
     const body = await request.json();
     const parsed = ExtensionActionSchema.parse(body);
-    let affectedExtensionId = "";
+    if (parsed.action === "inspect") {
+      // Reads and checks the source. Writes nothing and changes no state.
+      const inspection = inspectExternalExtension({ source: parsed.source, ref: parsed.ref ?? null });
+      return NextResponse.json({ success: true, data: { inspection } });
+    }
 
+    // Install, update and uninstall share one ordered path (lifecycle.ts): a new install
+    // starts off, servers stop before a folder changes, and the runtime and servers resync.
     if (parsed.action === "install") {
-      const previousIds = new Set(buildGlobalExtensionEntries().map((entry) => entry.id));
-      const installed = installExternalExtension({
+      await installExtension({
         source: parsed.source,
         ref: parsed.ref ?? null,
+        expectedDigest: parsed.expectedDigest ?? null,
       });
-      if (!previousIds.has(installed.id)) {
-        setGlobalExtensionEnabled(installed.id, false);
-      }
-      affectedExtensionId = installed.id;
     } else if (parsed.action === "update") {
-      updateExternalExtension(parsed.extensionId);
-      affectedExtensionId = parsed.extensionId;
+      await updateExtension(parsed.extensionId, { expectedDigest: parsed.expectedDigest ?? null });
     } else {
-      const removed = uninstallExternalExtension(parsed.extensionId);
+      const removed = await uninstallExtension(parsed.extensionId);
       if (!removed) {
         return NextResponse.json({ success: false, error: "External extension not found" }, { status: 404 });
       }
-      clearGlobalExtensionState(parsed.extensionId);
-      pruneExtensionReferences(parsed.extensionId);
-      affectedExtensionId = parsed.extensionId;
     }
 
-    await reloadExtensionRuntimeRegistry(parsed.action === "uninstall" ? "uninstall" : "reload", affectedExtensionId);
     const runtime = await getExtensionRuntimeStatus();
     return NextResponse.json({
       success: true,

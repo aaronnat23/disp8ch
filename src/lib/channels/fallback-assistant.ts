@@ -1,6 +1,8 @@
 import { getAgentById, getDefaultAgent } from "@/lib/agents/registry";
 import { getModelConfig } from "@/lib/agents/model-router";
 import { callModel, streamModel } from "@/lib/agents/multi-provider";
+import { getTurnAbortSignal } from "@/lib/agents/turn-usage-meter";
+import { PRECISION_REASONING_TOKEN_ALLOWANCE, withPrecisionReasoning } from "@/lib/agents/provider-routing";
 import {
   getOrCreateChannelSessionStartupSnapshot,
   type ChannelSessionStartupSnapshotRecord,
@@ -115,6 +117,10 @@ type FallbackDiagnostics = {
   recoveryError?: string;
   returnedEmptyFallback?: boolean;
   modelToolEvidenceCount?: number;
+  /** The final no-tool answer call ran with light reasoning. */
+  precisionReasoning?: boolean;
+  /** The model returned an empty reply once, so the answer call was sent a second time. */
+  emptyReplyRetried?: boolean;
   promptMetrics?: {
     stableChars: number;
     contextChars: number;
@@ -561,6 +567,12 @@ export function resolveExplicitWorkflowNoMatchText(params: {
 export async function resolveChannelResponseWithFallback(params: {
   routed: RouteToWorkflowResult;
   rawMessage: string;
+  /**
+   * The user's own request when `rawMessage` wraps it with skill packs, format rules, or repair
+   * instructions. The system-prompt builder classifies request shape on this text, so wrapper
+   * wording cannot trigger task templates the user never asked for.
+   */
+  userMessage?: string;
   sessionId: string;
   agentId: string;
   /** Optional emit hook so the fallback path can stream tokens to the WebChat UI. */
@@ -577,6 +589,18 @@ export async function resolveChannelResponseWithFallback(params: {
   preflightEvidence?: string;
   /** Optional structured metrics for the route-owned preflight pass. */
   preflightMetrics?: Record<string, unknown>;
+  /**
+   * When true, no model-callable tools are attached. Callers set this when routing already decided
+   * the turn needs no tools (the composition path), so the answer is one plain streamed call.
+   */
+  disableTools?: boolean;
+  /**
+   * When true, the final no-tool answer call runs with light reasoning for models that support it
+   * (see `withPrecisionReasoning`), with extra output room for the reasoning tokens.
+   */
+  precisionReasoning?: boolean;
+  /** Extra working-method instruction for this answer, appended to the system prompt. */
+  answerInstruction?: string;
 }): Promise<ResolvedChannelResponse> {
   let responseText = params.routed.response;
   let routeSource: string = params.routed.source;
@@ -645,7 +669,7 @@ export async function resolveChannelResponseWithFallback(params: {
       toolset.add("memory_get");
       toolset.add("session_recall");
       // ── Respect contract: toolPolicy=forbidden means no model-callable tools ──
-      if (contract.toolPolicy === "forbidden") {
+      if (contract.toolPolicy === "forbidden" || params.disableTools) {
         toolset.clear();
       }
       const toolBudget = createToolBudgetPolicy(lane);
@@ -653,11 +677,12 @@ export async function resolveChannelResponseWithFallback(params: {
       const thoroughnessInstruction = buildThoroughnessInstruction(thoroughness);
       const evidencePlanInstruction = formatEvidencePlanInstruction(evidencePlan);
       const outputShapeInstruction = formatRequestedOutputShapeInstruction(params.rawMessage);
-      const requiresToolUse = laneRequiresToolUse(lane, params.rawMessage);
+      const requiresToolUse = !params.disableTools && laneRequiresToolUse(lane, params.rawMessage);
 
       const promptParts = buildWebchatSystemPromptParts({
         lane,
         message: params.rawMessage,
+        userMessage: params.userMessage,
         sessionId: params.sessionId,
         agentId: agent.id,
         provider: model.provider,
@@ -698,6 +723,7 @@ export async function resolveChannelResponseWithFallback(params: {
         requiresToolUse ? buildRequiredToolUseInstruction(lane) : "",
         agent.systemPrompt || model.agentSystemPrompt || "You are a helpful AI assistant for disp8ch.",
         "Answer directly and practically. If the user asks about disp8ch itself, answer from the available workspace context when relevant.",
+        params.answerInstruction?.trim() || "",
       ]
         .filter(Boolean)
         .join("\n\n");
@@ -929,44 +955,52 @@ export async function resolveChannelResponseWithFallback(params: {
         }
         let fallbackResult: Awaited<ReturnType<typeof callModel>> | null = null;
         try {
-          fallbackResult = emit
-            ? await streamModel(
-                {
-                  provider: model.provider,
-                  modelId: model.modelId,
-                  apiKey: model.apiKey,
-                  baseUrl: model.baseUrl,
-                  systemPrompt,
-                  userMessage,
-                  maxTokens: resolveAnswerMaxTokens({
-                    modelMaxTokens: model.maxTokens,
-                    lane,
-                    mode: thoroughness.accuracyMode,
-                    usedTools: false,
-                    compactDirect,
-                  }),
-                  temperature: model.temperature,
-                  fastMode: model.fastMode,
-                },
-                (token) => emit("stream:token", { token }),
-              )
-            : await callModel({
-                provider: model.provider,
-                modelId: model.modelId,
-                apiKey: model.apiKey,
-                baseUrl: model.baseUrl,
-                systemPrompt,
-                userMessage,
-                maxTokens: resolveAnswerMaxTokens({
-                  modelMaxTokens: model.maxTokens,
-                  lane,
-                  mode: thoroughness.accuracyMode,
-                  usedTools: false,
-                  compactDirect,
-                }),
-                temperature: model.temperature,
-                fastMode: model.fastMode,
+          // Reasoning tokens count against max_tokens, so the precision call gets extra room.
+          const baseAnswerMaxTokens = resolveAnswerMaxTokens({
+            modelMaxTokens: model.maxTokens,
+            lane,
+            mode: thoroughness.accuracyMode,
+            usedTools: false,
+            compactDirect,
+          });
+          const answerMaxTokens = baseAnswerMaxTokens + (params.precisionReasoning ? PRECISION_REASONING_TOKEN_ALLOWANCE : 0);
+          fallbackDiagnostics.precisionReasoning = params.precisionReasoning === true;
+          const answerRequest = {
+            provider: model.provider,
+            modelId: model.modelId,
+            apiKey: model.apiKey,
+            baseUrl: model.baseUrl,
+            systemPrompt,
+            userMessage,
+            maxTokens: answerMaxTokens,
+            temperature: model.temperature,
+            fastMode: model.fastMode,
+          };
+          const runAnswer = () => emit
+            ? streamModel(answerRequest, (token) => emit("stream:token", { token }))
+            : callModel(answerRequest);
+          fallbackResult = params.precisionReasoning
+            ? await withPrecisionReasoning(runAnswer)
+            : await runAnswer();
+          // An empty reply is usually reasoning that used up the output budget, or a stream that
+          // ended without text. Ask once more before falling back to the canned greeting. A
+          // precision call is retried with reasoning off and the normal output budget, which is
+          // the setting that returns text reliably. A turn the user stopped is never retried.
+          if (!fallbackResult.response?.trim() && getTurnAbortSignal()?.aborted !== true) {
+            fallbackDiagnostics.emptyReplyRetried = true;
+            const retryRequest = { ...answerRequest, maxTokens: baseAnswerMaxTokens };
+            try {
+              const retried = emit
+                ? await streamModel(retryRequest, (token) => emit("stream:token", { token }))
+                : await callModel(retryRequest);
+              if (retried.response?.trim()) fallbackResult = retried;
+            } catch (retryError) {
+              log.warn("Empty-reply retry failed; using the original empty reply", {
+                sessionId: params.sessionId,
+                error: retryError instanceof Error ? retryError.message : String(retryError),
               });
+            }
+          }
           responseText = fallbackResult.response?.trim() || EMPTY_MODEL_REPLY_FALLBACK;
           routeSource = "fallback-assistant";
         } catch (error) {

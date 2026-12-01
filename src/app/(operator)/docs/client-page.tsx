@@ -44,6 +44,33 @@ const quickstartSteps = [
   },
 ];
 
+const extensionAuthoringNotes = [
+  {
+    name: "What an extension is",
+    bullets: [
+      "A folder with a disp8ch.plugin.json manifest: id, name and description, plus optional version, engines, skills, runtime and mcpServers.",
+      "Skills are folders with a SKILL.md. A runtime module runs inside the app. MCP servers give agents tools.",
+      "engines.disp8ch sets the app versions it supports, for example >=1.5.0. An extension that does not match is not loaded.",
+    ],
+  },
+  {
+    name: "How it is installed",
+    bullets: [
+      "On Extensions, enter a folder, a git URL or owner/repo and press Check. Nothing is installed until you confirm the preview.",
+      "Install takes exactly what was checked. If the source changed since, it asks you to check again.",
+      "New extensions start off. An update keeps the previous version if anything fails.",
+    ],
+  },
+  {
+    name: "What to know about safety",
+    bullets: [
+      "A runtime module runs with the app's permissions. The security scan is a pattern check, not a sandbox.",
+      "An extension's MCP servers run only for agents that have it on, need approval per call by default, and do not get the app's keys.",
+      "Install only from sources you trust.",
+    ],
+  },
+];
+
 const installPaths = [
   {
     name: "One-Line Install",
@@ -343,7 +370,7 @@ const llmSetups = [
       "For comparison runs, set `BENCH_PROVIDER=deepseek`, `BENCH_DISP8CH_PROVIDER=deepseek`, and `BENCH_MODEL` to the same model ID.",
       "Run app servers and harness commands from Windows `cmd.exe` or PowerShell when doing benchmark-quality local comparisons.",
     ],
-    command: "pnpm.cmd exec tsx scripts\\cli.ts models add deepseek env:DEEPSEEK_API_KEY --model deepseek-v4-flash",
+    command: "pnpm.cmd exec tsx scripts\\cli.ts models add deepseek env:DEEPSEEK_API_KEY --model deepseek-flash",
   },
   {
     name: "Claude Code OAuth",
@@ -651,7 +678,7 @@ const workflowBuildingGuide = [
     steps: [
       'Tell WebChat what you want, e.g. "Create a workflow that triggers on a webchat message, summarizes it with an agent, and replies."',
       "WebChat returns a confirmation-gated plan; nothing is created until you reply confirm.",
-      'Keep editing in chat: "add an HTTP request node", "set the agent model to deepseek-v4-flash", "activate it", or "run it" — each change is applied to the real workflow.',
+      'Keep editing in chat: "add an HTTP request node", "set the agent model to deepseek-flash", "activate it", or "run it" — each change is applied to the real workflow.',
     ],
   },
   {
@@ -810,6 +837,27 @@ export default function DocsPage() {
                   </ul>
                 </div>
               ))}
+            </CardContent>
+          </Card>
+
+          <Card id="writing-extensions" className="scroll-mt-6">
+            <CardHeader>
+              <CardTitle>Writing An Extension</CardTitle>
+            </CardHeader>
+            <CardContent className="grid gap-4 lg:grid-cols-3">
+              {extensionAuthoringNotes.map((item) => (
+                <div key={item.name} className="rounded-lg border border-border p-4">
+                  <div className="mb-2 text-sm font-semibold">{item.name}</div>
+                  <ul className="space-y-2 text-xs leading-5 text-muted-foreground">
+                    {item.bullets.map((bullet) => (
+                      <li key={bullet}>- {bullet}</li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+              <p className="text-xs text-muted-foreground lg:col-span-3">
+                The full guide, with a complete example, is <code>extensions/README.md</code> in the app folder.
+              </p>
             </CardContent>
           </Card>
 

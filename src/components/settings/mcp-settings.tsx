@@ -22,6 +22,8 @@ interface MCPServerConfig {
   tools?: {
     policies?: Record<string, { enabled?: boolean; readonly?: boolean; approvalMode?: "off" | "model" | "human" }>;
   };
+  /** Set when an installed extension owns this server. */
+  source?: { type: "extension"; extensionId: string; server: string; envKeys?: string[] };
 }
 
 type AgentOption = {
@@ -295,8 +297,12 @@ export function MCPSettings() {
           </div>
         )}
 
-        {servers.map((server, i) => (
-          <div key={i} className="rounded-md border p-4 space-y-4 bg-muted/20">
+        {servers.map((server, i) => {
+          // An extension owns this server: its name, command, arguments and scope follow the
+          // extension, and any edit to them is put back on the next sync.
+          const managedBy = server.source?.type === "extension" ? server.source.extensionId : null;
+          return (
+          <div key={i} className="rounded-md border p-4 space-y-4 bg-muted/20" data-managed-by={managedBy ?? undefined}>
             <div className="flex items-start justify-between">
               <div className="flex gap-2 items-center">
                 <Server className="w-5 h-5 text-muted-foreground" />
@@ -304,10 +310,17 @@ export function MCPSettings() {
                 <span className="rounded border px-2 py-0.5 text-xs">
                   {statuses.find((s) => s.name === server.name)?.status || "not connected"}
                 </span>
+                {managedBy ? (
+                  <a href="/extensions" className="rounded border px-2 py-0.5 text-xs text-muted-foreground hover:text-foreground">
+                    Managed by extension {managedBy}
+                  </a>
+                ) : null}
               </div>
-              <Button variant="ghost" size="sm" onClick={() => removeServer(i)}>
-                <Trash2 className="w-4 h-4 text-destructive" />
-              </Button>
+              {managedBy ? null : (
+                <Button variant="ghost" size="sm" onClick={() => removeServer(i)} aria-label={`Remove ${server.name}`}>
+                  <Trash2 className="w-4 h-4 text-destructive" />
+                </Button>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-4">
@@ -318,6 +331,7 @@ export function MCPSettings() {
                   onChange={(e) => updateServer(i, { ...server, name: e.target.value })}
                   placeholder="e.g. github-mcp"
                   className="mt-1"
+                  readOnly={Boolean(managedBy)}
                 />
               </div>
               <div>
@@ -325,6 +339,7 @@ export function MCPSettings() {
                 <Select
                   value={server.transport}
                   onValueChange={(v: "stdio" | "http") => updateServer(i, { ...server, transport: v })}
+                  disabled={Boolean(managedBy)}
                 >
                   <SelectTrigger className="mt-1">
                     <SelectValue />
@@ -346,6 +361,7 @@ export function MCPSettings() {
                     onChange={(e) => updateServer(i, { ...server, command: e.target.value })}
                     placeholder="e.g. npx"
                     className="mt-1"
+                    readOnly={Boolean(managedBy)}
                   />
                 </div>
                 <div>
@@ -355,6 +371,7 @@ export function MCPSettings() {
                     onChange={(e) => updateServer(i, { ...server, args: e.target.value.split(" ").filter(Boolean) })}
                     placeholder="-y @modelcontextprotocol/server-postgres"
                     className="mt-1"
+                    readOnly={Boolean(managedBy)}
                   />
                   <p className="text-xs text-muted-foreground mt-1">If args contain spaces or quotes, edit via JSON manually.</p>
                 </div>
@@ -367,6 +384,7 @@ export function MCPSettings() {
                   onChange={(e) => updateServer(i, { ...server, url: e.target.value })}
                   placeholder="http://localhost:3000/sse"
                   className="mt-1"
+                  readOnly={Boolean(managedBy)}
                 />
               </div>
             )}
@@ -375,6 +393,19 @@ export function MCPSettings() {
                 {statuses.find((s) => s.name === server.name)?.lastError}
               </div>
             ) : null}
+            {managedBy ? (
+              <div className="rounded-md border p-3">
+                <Label>Who can use this server?</Label>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {server.allowedAgents?.length
+                    ? `Agents with ${managedBy} turned on: ${server.allowedAgents
+                        .map((agentId) => agents.find((agent) => agent.id === agentId)?.name || agentId)
+                        .join(", ")}.`
+                    : `No agent has ${managedBy} turned on, so this server does not run.`}{" "}
+                  Change this on the <a href="/extensions" className="underline">Extensions</a> page.
+                </p>
+              </div>
+            ) : (
             <div className="rounded-md border p-3">
               <Label>Who can use this server?</Label>
               <p className="mt-1 text-xs text-muted-foreground">
@@ -425,6 +456,29 @@ export function MCPSettings() {
                 </p>
               ) : null}
             </div>
+            )}
+            {managedBy && server.transport === "stdio" && (server.source?.envKeys?.length ?? 0) > 0 ? (
+              <div className="rounded-md border p-3">
+                <Label>Values this server asks for</Label>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  An extension&apos;s server gets only these values and a minimal system environment, not the app&apos;s own keys.
+                </p>
+                <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                  {(server.source?.envKeys ?? []).map((key) => (
+                    <div key={key}>
+                      <Label className="text-xs">{key}</Label>
+                      <Input
+                        type="password"
+                        autoComplete="off"
+                        value={server.env?.[key] ?? ""}
+                        onChange={(e) => updateServer(i, { ...server, env: { ...(server.env || {}), [key]: e.target.value } })}
+                        className="mt-1"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
             <div className="rounded-md border p-3">
               <div className="mb-2 flex items-center gap-2 text-xs font-semibold">
                 <Wrench className="h-3.5 w-3.5" /> Tools
@@ -472,7 +526,8 @@ export function MCPSettings() {
               )}
             </div>
           </div>
-        ))}
+          );
+        })}
 
         {servers.length === 0 && (
           <div className="text-center py-8 text-muted-foreground bg-muted/10 rounded-md border border-dashed">

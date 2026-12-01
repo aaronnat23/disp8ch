@@ -17,6 +17,7 @@
  */
 
 import Anthropic from "@anthropic-ai/sdk";
+import { getTurnAbortSignal, recordModelCall } from "@/lib/agents/turn-usage-meter";
 import OpenAI from "openai";
 import crypto from "node:crypto";
 import { logger } from "@/lib/utils/logger";
@@ -24,7 +25,7 @@ import { callModel } from "@/lib/agents/multi-provider";
 import type { ModelProvider } from "@/types/model";
 import type { ApprovalPolicy } from "@/types/execution";
 import type { ToolDefinition, ToolExecutionPolicy } from "@/lib/engine/tools";
-import { disposeToolRuntimeSession, enforceAggregateToolResultBudget, executeToolWithConfirmation, SessionYieldSignal } from "@/lib/engine/tools";
+import { disposeToolRuntimeSession, enforceAggregateToolResultBudget, executeToolWithConfirmation, resolveSpillOwner, resolveToolOutputBudget, SessionYieldSignal } from "@/lib/engine/tools";
 import { resolveProviderBaseUrl } from "@/lib/agents/provider-base-url";
 import { resolveAnthropicFastServiceTier, resolveOpenAIFastServiceTier } from "@/lib/agents/fast-mode";
 import { resolveOpenAIRequestTimeoutMs } from "@/lib/agents/provider-timeouts";
@@ -34,11 +35,11 @@ import { providerRequiresApiKey } from "@/lib/agents/provider-plugins";
 import { getProviderRequiredHeaders, providerUsesOAuth } from "@/lib/agents/provider-auth-registry";
 import { resolveProviderOAuthCredential } from "@/lib/agents/provider-oauth";
 import { buildAnthropicClient } from "@/lib/agents/anthropic-oauth";
-import { normalizeProviderScopedModelId, resolveProviderApiMode } from "@/lib/agents/provider-routing";
+import { getOpenAIChatExtraParams, normalizeProviderScopedModelId, resolveProviderApiMode, readCachedInputTokens } from "@/lib/agents/provider-routing";
 import { checkModelToolSupport } from "@/lib/agents/model-capabilities";
 import { resolveModelAlias } from "@/lib/agents/model-aliases";
 import { getContextEngine } from "@/lib/agents/context/engine";
-import { isBatchSafeForParallel, type BatchToolCall } from "@/lib/agents/tool-parallel-safety";
+import { isBatchSafeForParallel, runToolBatch, type BatchToolCall } from "@/lib/agents/tool-parallel-safety";
 import type { CompactOpts } from "@/lib/agents/context/types";
 import { prepareAnthropicPromptCaching } from "@/lib/agents/anthropic-prompt-caching";
 import { resolveSmartRoute } from "@/lib/agents/smart-routing";
@@ -67,7 +68,7 @@ import {
 } from "@/lib/channels/tool-budget";
 import {
   type EvidenceItem,
-  createEvidenceItem,
+  createEvidenceItems,
   formatEvidenceLedger,
 } from "@/lib/channels/evidence-ledger";
 import { ToolTracer } from "@/lib/agents/tool-trace";
@@ -248,6 +249,19 @@ async function synthesizeFinalAnswer(opts: {
   }
 }
 
+/**
+ * A round that ended normally (or ran out of output room) with no text and no tool calls has
+ * nothing to finalize: the loop would answer "[No response]". A model that spent its output on
+ * reasoning, or a stream that closed without content, usually answers when the same round is sent
+ * again, so the loop re-requests that round once per call. A refusal, filter or provider error
+ * is not an empty round and is never retried; a stopped turn throws before this is reached.
+ */
+function isEmptyRoundWorthRetrying(round: { text: string; toolCallCount: number; stopReason: string | null | undefined }): boolean {
+  if (round.text.trim().length > 0 || round.toolCallCount > 0) return false;
+  const reason = round.stopReason ?? null;
+  return reason === null || reason === "stop" || reason === "length" || reason === "end_turn" || reason === "max_tokens";
+}
+
 async function finalizeToolLoopAnswer(opts: ToolCallOptions, draftAnswer: string, evidence: EvidenceItem[]): Promise<string> {
   const answer = draftAnswer.trim() || "[No response]";
   const mode = opts.accuracyMode ?? "balanced";
@@ -261,8 +275,17 @@ async function finalizeToolLoopAnswer(opts: ToolCallOptions, draftAnswer: string
     evidence,
   });
 
+  if (!quality.ok) log.info("Tool-loop draft quality issues", { issues: quality.issues, mode, deferFinalRewrite: opts.deferFinalRewrite === true });
   if (mode !== "thorough" && quality.ok) return answer;
   if (mode === "balanced" && quality.ok) return answer;
+  // The caller rewrites this draft once more in any case, so it gets the draft as is and any real
+  // problem found here (unverified paths or URLs, unsupported claims) to fix in that one rewrite.
+  // Length is not such a problem: a correct lookup is short.
+  if (opts.deferFinalRewrite) {
+    const issues = quality.issues.filter((issue) => issue !== "too_short");
+    if (issues.length > 0) opts.onDeferredDraftIssues?.(issues, quality.repairInstruction);
+    return answer;
+  }
 
   const synthesized = await synthesizeFinalAnswer({
     provider: opts.provider,
@@ -318,11 +341,43 @@ function isReadOnlyToolAction(name: string, args: Record<string, unknown>): bool
   return false;
 }
 
-function getOpenAIChatExtraParams(provider: string, modelId: string): Record<string, unknown> {
-  if (provider === "deepseek" && /^deepseek-v4-/i.test(modelId)) {
-    return { thinking: { type: "disabled" } };
+/**
+ * Parse tool-call arguments as a provider streamed them. Providers can stop
+ * mid-arguments (for example at max_tokens); those calls must not run with empty
+ * input, because a required argument then silently becomes a wrong action.
+ */
+function parseToolArguments(raw: string | null | undefined): { args: Record<string, unknown>; malformed: boolean } {
+  const text = String(raw ?? "").trim();
+  if (!text) return { args: {}, malformed: false };
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return { args: parsed as Record<string, unknown>, malformed: false };
+    }
+    return { args: {}, malformed: true };
+  } catch {
+    return { args: {}, malformed: true };
   }
-  return {};
+}
+
+/**
+ * Bound one batch of tool results by their shared budget. Each result is matched to
+ * its tool and to the calling agent, so a result shortened here is stored, or
+ * deliberately not stored, by the same rules as one shortened inside its own call.
+ */
+function boundToolBatch(
+  results: string[],
+  toolNames: ReadonlyArray<string | undefined>,
+  opts: { modelId: string; agentId?: string },
+): string[] {
+  return enforceAggregateToolResultBudget(results, resolveToolOutputBudget(opts.modelId).aggregate, {
+    toolNames,
+    agentId: resolveSpillOwner(opts.agentId),
+  });
+}
+
+function formatMalformedToolCall(name: string): string {
+  return `[Tool not run: ${name}] The call's arguments were invalid JSON and could not be parsed, most likely because the response was cut off. Nothing was executed. Send the call again with complete JSON arguments, splitting very large content into smaller steps if needed.`;
 }
 
 function isRateLimitError(err: unknown): boolean {
@@ -494,6 +549,9 @@ async function injectActiveMemoryContext(opts: ToolCallOptions): Promise<ToolCal
     const sessionContext = exactIdentifierQuery && memoryAccess === "agent" ? loadRecentIdentifierQueryContext(sessionId) : "";
     const preferredLane = inferPreferredMemoryLane(query);
     const visibility = buildSearchVisibility(memoryAccess, opts.workflowId);
+    // Background context runs before every turn, so it skips the query-rewrite model call; the
+    // agent can still call memory_search, which keeps it. An exact identifier recall keeps it too,
+    // because this context is meant to answer that question directly.
     const primary = await manager.search({
       query,
       limit: exactIdentifierQuery ? 60 : 20,
@@ -502,6 +560,7 @@ async function injectActiveMemoryContext(opts: ToolCallOptions): Promise<ToolCal
       sessionKey: sessionId,
       lane: preferredLane,
       visibility,
+      queryExpansion: exactIdentifierQuery,
     });
     const variantQuery = exactIdentifierQuery ? buildRecallIdentifierVariant(query) : null;
     const variant =
@@ -634,6 +693,14 @@ export interface ToolCallOptions {
   accuracyMode?: "fast" | "balanced" | "thorough";
   /** Maximum expanded tool budget when accuracy mode allows expansion. */
   maxExpandedToolBudget?: number;
+  /**
+   * The caller rewrites the final answer itself (the agentic runtime's precision pass for exact
+   * lookups and counts, or its research synthesis), so the draft is returned as is instead of getting
+   * the thorough-mode rewrite as well; its quality issues go to onDeferredDraftIssues.
+   */
+  deferFinalRewrite?: boolean;
+  /** With deferFinalRewrite, receives the draft's quality issues so the caller's rewrite can fix them. */
+  onDeferredDraftIssues?: (issues: string[], repairInstruction: string) => void;
   /** Wall-clock time to reserve for final synthesis before spending more time on tools. */
   synthReserveMs?: number;
   /** Tracer instance for telemetry. */
@@ -652,6 +719,8 @@ export interface ToolCallResult {
   tokensUsed: number;
   tokensIn: number;
   tokensOut: number;
+  /** Portion of tokensIn the provider served from its prompt cache. */
+  cachedTokens?: number;
   yielded?: boolean;
   provider?: string;
   modelId?: string;
@@ -737,7 +806,9 @@ export async function executeToolForModel(
       },
     );
     throwIfToolCallAborted(opts.signal);
-    const isError = /^(?:Unknown tool|Tool failed|Error executing tool|Failed to execute tool)\b/i.test(result.trim());
+    // executeTool catches its own exceptions and returns "Tool error: ..."; directory tools return
+    // "Error reading ..."; argument checks return "Error: ...". All of them are failed calls.
+    const isError = isToolFailureOutput(result);
     opts.onToolResult?.(name, !isError, isError ? result.trim() : result);
     if (isError) {
       return failureController.record(name, args, new Error(result.trim()));
@@ -814,7 +885,7 @@ function resolveLimit(maxToolCalls: number | undefined): number {
 
 function buildYieldResult(
   signal: SessionYieldSignal,
-  state: { toolsUsed: string[]; tokensUsed: number; tokensIn: number; tokensOut: number },
+  state: { toolsUsed: string[]; tokensUsed: number; tokensIn: number; tokensOut: number; cachedTokens?: number },
 ): ToolCallResult {
   return {
     response: signal.responseMessage,
@@ -822,6 +893,7 @@ function buildYieldResult(
     tokensUsed: state.tokensUsed,
     tokensIn: state.tokensIn,
     tokensOut: state.tokensOut,
+    cachedTokens: state.cachedTokens,
     yielded: true,
   };
 }
@@ -840,6 +912,7 @@ async function callAnthropicWithTools(opts: ToolCallOptions): Promise<ToolCallRe
   let tokensUsed = 0;
   let tokensIn   = 0;
   let tokensOut  = 0;
+  let cachedTokens = 0;
   const limit = resolveLimit(opts.maxToolCalls);
   const loopDetector = new LoopDetector();
   const failureController = new ToolFailureController();
@@ -851,6 +924,7 @@ async function callAnthropicWithTools(opts: ToolCallOptions): Promise<ToolCallRe
   );
   const evidence: EvidenceItem[] = [];
   const tracer = opts.tracer ?? new ToolTracer(opts.channelSessionId, opts.agentId, opts.provider, opts.modelId);
+  let emptyRoundRetried = false;
 
   const serviceTier = resolveAnthropicFastServiceTier({
     provider: opts.provider,
@@ -888,7 +962,7 @@ async function callAnthropicWithTools(opts: ToolCallOptions): Promise<ToolCallRe
       });
       tracer.recordDeadlineFallback();
       log.info(tracer.formatSummary(toolsUsed));
-      return { response: synthesis, toolsUsed, tokensUsed, tokensIn, tokensOut, tracer };
+      return { response: synthesis, toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens, tracer };
     }
     if (toolsUsed.length > 0 && Date.now() > deadline - synthReserveMs) {
       tracer.recordSynthesisStart(evidence.length, Math.max(0, deadline - Date.now()), "synthesis reserve reached");
@@ -902,7 +976,7 @@ async function callAnthropicWithTools(opts: ToolCallOptions): Promise<ToolCallRe
       });
       tracer.recordSynthesisComplete(Date.now() - synthStart, synthesis.length, evidence.length > 0);
       log.info(tracer.formatSummary(toolsUsed));
-      return { response: synthesis, toolsUsed, tokensUsed, tokensIn, tokensOut, tracer };
+      return { response: synthesis, toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens, tracer };
     }
     const prepared = await contextEngine.prepareAnthropic(messages, compactOpts);
     messages = prepared.messages;
@@ -924,16 +998,19 @@ async function callAnthropicWithTools(opts: ToolCallOptions): Promise<ToolCallRe
 
     const contentBlocks: Array<Anthropic.TextBlockParam | Anthropic.ToolUseBlockParam> = [];
     const toolInputDeltas = new Map<number, string>();
+    const malformedToolUseIds = new Set<string>();
     let text = "";
     let stopReason: "end_turn" | "max_tokens" | "stop_sequence" | "tool_use" | null = null;
     let inputTokens = 0;
     let outputTokens = 0;
+    let cacheReadTokens = 0;
 
     for await (const event of stream) {
       throwIfToolCallAborted(opts.signal);
       if (event.type === "message_start") {
         inputTokens = event.message.usage.input_tokens ?? inputTokens;
         outputTokens = event.message.usage.output_tokens ?? outputTokens;
+        cacheReadTokens = readCachedInputTokens(event.message.usage);
         stopReason = event.message.stop_reason ?? stopReason;
         continue;
       }
@@ -973,11 +1050,9 @@ async function callAnthropicWithTools(opts: ToolCallOptions): Promise<ToolCallRe
         if (block?.type === "tool_use") {
           const partialJson = toolInputDeltas.get(event.index);
           if (partialJson) {
-            try {
-              block.input = JSON.parse(partialJson) as Record<string, unknown>;
-            } catch {
-              block.input = {};
-            }
+            const parsedInput = parseToolArguments(partialJson);
+            block.input = parsedInput.args;
+            if (parsedInput.malformed) malformedToolUseIds.add(block.id);
           }
         }
         continue;
@@ -988,14 +1063,28 @@ async function callAnthropicWithTools(opts: ToolCallOptions): Promise<ToolCallRe
       }
     }
 
-    tokensIn += inputTokens;
+    // Anthropic reports cache reads separately from input_tokens. Count them as
+    // input so tokensIn means the same thing for every provider.
+    tokensIn += inputTokens + cacheReadTokens;
+    cachedTokens += cacheReadTokens;
     tokensOut += outputTokens;
     tokensUsed += inputTokens + outputTokens;
+    recordModelCall({ label: "tools:anthropic", tokensIn: inputTokens + cacheReadTokens, tokensOut: outputTokens, cachedTokens: cacheReadTokens });
     const content = contentBlocks.filter(Boolean);
+
+    if (
+      !emptyRoundRetried &&
+      isEmptyRoundWorthRetrying({ text, toolCallCount: content.filter((block) => block.type === "tool_use").length, stopReason })
+    ) {
+      emptyRoundRetried = true;
+      log.warn("Model returned an empty round; re-requesting it once", { provider: opts.provider, modelId: opts.modelId, stopReason });
+      i -= 1; // the retry does not use up a tool round
+      continue;
+    }
 
     if (stopReason === "end_turn") {
       const finalText = await finalizeToolLoopAnswer(opts, text, evidence);
-      return { response: finalText, toolsUsed, tokensUsed, tokensIn, tokensOut, tracer };
+      return { response: finalText, toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens, tracer };
     }
 
     if (stopReason === "tool_use") {
@@ -1004,8 +1093,12 @@ async function callAnthropicWithTools(opts: ToolCallOptions): Promise<ToolCallRe
       const toolUseBlocks = content.filter(
         (block): block is Anthropic.ToolUseBlockParam => block.type === "tool_use",
       );
-      const toolPromises = toolUseBlocks.map(async (block) => {
+      const toolTasks = toolUseBlocks.map((block) => async () => {
         const args = block.input as Record<string, unknown>;
+        if (malformedToolUseIds.has(block.id)) {
+          tracer.recordBudgetDecision("stop", `malformed arguments: ${block.name}`, toolBudget.totalUsed, toolBudget.currentLimit);
+          return { toolUseId: block.id, content: formatMalformedToolCall(block.name) };
+        }
         opts.onToolCall?.(block.name, args);
         if (failureController.isBlocked(block.name, args)) {
           tracer.recordBudgetDecision("stop", `blocked: ${block.name}`, toolBudget.totalUsed, toolBudget.currentLimit);
@@ -1040,7 +1133,7 @@ async function callAnthropicWithTools(opts: ToolCallOptions): Promise<ToolCallRe
           return { toolUseId: block.id, content };
         }
         tracer.recordToolEnd(block.name, content.length, true);
-        evidence.push(createEvidenceItem(block.name, args, content));
+        evidence.push(...createEvidenceItems(block.name, args, content));
         const useful = content.length > 50;
         toolBudget.recordResultUsefulness(useful);
         const noProgressGuidance = useful ? null : failureController.recordNoProgress(block.name, args, content);
@@ -1057,21 +1150,16 @@ async function callAnthropicWithTools(opts: ToolCallOptions): Promise<ToolCallRe
       );
       let pendingResults: Array<{ toolUseId: string; content: string }>;
       try {
-        if (batchSafetyAnthropic.parallel) {
-          pendingResults = await Promise.all(toolPromises);
-        } else {
-          // Sequential fallback — guards against clarify races, destructive bash,
-          // and overlapping write_file/edit_file/patch on the same path.
-          pendingResults = [];
-          for (const p of toolPromises) pendingResults.push(await p);
-        }
+        // Sequential mode guards against clarify races, destructive bash, ordered
+        // browser actions, and overlapping write_file/edit_file/patch on one path.
+        pendingResults = await runToolBatch(toolTasks, batchSafetyAnthropic.parallel);
       } catch (error) {
         if (error instanceof SessionYieldSignal) {
-          return buildYieldResult(error, { toolsUsed, tokensUsed, tokensIn, tokensOut });
+          return buildYieldResult(error, { toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens });
         }
         throw error;
       }
-      const budgetedResults = enforceAggregateToolResultBudget(pendingResults.map((result) => result.content));
+      const budgetedResults = boundToolBatch(pendingResults.map((result) => result.content), toolUseBlocks.map((block) => block.name), opts);
       const results: Anthropic.ToolResultBlockParam[] = pendingResults.map((result, index) => ({
         type: "tool_result",
         tool_use_id: result.toolUseId,
@@ -1083,7 +1171,7 @@ async function callAnthropicWithTools(opts: ToolCallOptions): Promise<ToolCallRe
 
     // max_tokens or unexpected stop reason — return whatever text we have
     const finalText = await finalizeToolLoopAnswer(opts, text || "[No response]", evidence);
-    return { response: finalText, toolsUsed, tokensUsed, tokensIn, tokensOut, tracer };
+    return { response: finalText, toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens, tracer };
   }
 
   const compressedEvidence = evidence.length > 0 ? compressEvidence(evidence) : "";
@@ -1137,6 +1225,8 @@ async function callOpenAIWithTools(opts: ToolCallOptions): Promise<ToolCallResul
   const evidence: EvidenceItem[] = [];
   const tracer = opts.tracer ?? new ToolTracer(opts.channelSessionId, opts.agentId, opts.provider, opts.modelId);
   let requiredToolRetryUsed = false;
+  let emptyRoundRetried = false;
+  let cachedTokens = 0;
 
   const serviceTier = resolveOpenAIFastServiceTier({
     provider: opts.provider,
@@ -1181,7 +1271,7 @@ async function callOpenAIWithTools(opts: ToolCallOptions): Promise<ToolCallResul
         evidence,
       });
       log.info(tracer.formatSummary(toolsUsed));
-      return { response: synthesis, toolsUsed, tokensUsed, tokensIn, tokensOut, tracer };
+      return { response: synthesis, toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens, tracer };
     }
     if (toolsUsed.length > 0 && Date.now() > deadline - synthReserveMs) {
       tracer.recordSynthesisStart(evidence.length, Math.max(0, deadline - Date.now()), "synthesis reserve reached");
@@ -1195,7 +1285,7 @@ async function callOpenAIWithTools(opts: ToolCallOptions): Promise<ToolCallResul
       });
       tracer.recordSynthesisComplete(Date.now() - synthStart, synthesis.length, evidence.length > 0);
       log.info(tracer.formatSummary(toolsUsed));
-      return { response: synthesis, toolsUsed, tokensUsed, tokensIn, tokensOut, tracer };
+      return { response: synthesis, toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens, tracer };
     }
     const prepared = await contextEngine.prepareOpenAI(messages, compactOptsOAI);
     messages = prepared.messages;
@@ -1223,6 +1313,7 @@ async function callOpenAIWithTools(opts: ToolCallOptions): Promise<ToolCallResul
     let usagePromptTokens = 0;
     let usageCompletionTokens = 0;
     let usageTotalTokens = 0;
+    let usageCachedTokens = 0;
 
     for await (const chunk of stream) {
       throwIfToolCallAborted(opts.signal);
@@ -1231,6 +1322,7 @@ async function callOpenAIWithTools(opts: ToolCallOptions): Promise<ToolCallResul
         usagePromptTokens = chunk.usage.prompt_tokens ?? usagePromptTokens;
         usageCompletionTokens = chunk.usage.completion_tokens ?? usageCompletionTokens;
         usageTotalTokens = chunk.usage.total_tokens ?? usageTotalTokens;
+        usageCachedTokens = readCachedInputTokens(chunk.usage);
       }
       if (!c) continue;
       if (c.finish_reason) finishReason = c.finish_reason;
@@ -1257,6 +1349,18 @@ async function callOpenAIWithTools(opts: ToolCallOptions): Promise<ToolCallResul
     tokensIn += usagePromptTokens;
     tokensOut += usageCompletionTokens;
     tokensUsed += usageTotalTokens;
+    cachedTokens += usageCachedTokens;
+    recordModelCall({ label: "tools:openai", tokensIn: usagePromptTokens, tokensOut: usageCompletionTokens, cachedTokens: usageCachedTokens });
+
+    if (
+      !emptyRoundRetried &&
+      isEmptyRoundWorthRetrying({ text: accumulatedText, toolCallCount: toolCallDeltas.size, stopReason: finishReason })
+    ) {
+      emptyRoundRetried = true;
+      log.warn("Model returned an empty round; re-requesting it once", { provider: opts.provider, modelId: opts.modelId, finishReason });
+      i -= 1; // the retry does not use up a tool round
+      continue;
+    }
 
     if (
       opts.requireToolUse &&
@@ -1277,7 +1381,7 @@ async function callOpenAIWithTools(opts: ToolCallOptions): Promise<ToolCallResul
 
     if (finishReason === "stop" || (toolCallDeltas.size === 0 && accumulatedText.length > 0)) {
       const finalText = await finalizeToolLoopAnswer(opts, accumulatedText || "[No response]", evidence);
-      return { response: finalText, toolsUsed, tokensUsed, tokensIn, tokensOut, tracer };
+      return { response: finalText, toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens, tracer };
     }
 
     if (finishReason === "tool_calls" || toolCallDeltas.size > 0) {
@@ -1297,13 +1401,15 @@ async function callOpenAIWithTools(opts: ToolCallOptions): Promise<ToolCallResul
       const toolCalls = reconstructedToolCalls;
       for (const tc of toolCalls) {
         throwIfToolCallAborted(opts.signal);
-        let args: Record<string, unknown> = {};
-        try { args = JSON.parse(tc.function.arguments) as Record<string, unknown>; } catch { /* ok */ }
-        opts.onToolCall?.(tc.function.name, args);
+        const parsedCall = parseToolArguments(tc.function.arguments);
+        if (!parsedCall.malformed) opts.onToolCall?.(tc.function.name, parsedCall.args);
       }
-      const toolCallPromises = toolCalls.map(async (tc) => {
-        let args: Record<string, unknown> = {};
-        try { args = JSON.parse(tc.function.arguments) as Record<string, unknown>; } catch { /* ok */ }
+      const toolCallTasks = toolCalls.map((tc) => async () => {
+        const { args, malformed } = parseToolArguments(tc.function.arguments);
+        if (malformed) {
+          tracer.recordBudgetDecision("stop", `malformed arguments: ${tc.function.name}`, toolBudget.totalUsed, toolBudget.currentLimit);
+          return { toolCallId: tc.id, content: formatMalformedToolCall(tc.function.name) };
+        }
 
         if (failureController.isBlocked(tc.function.name, args)) {
           const msg = `[Tool blocked: ${tc.function.name}] This exact call was previously blocked or failed repeatedly. Use collected evidence instead.`;
@@ -1327,7 +1433,7 @@ async function callOpenAIWithTools(opts: ToolCallOptions): Promise<ToolCallResul
                 const failure = isErr ? failureController.getRecord(tc.function.name, args) : null;
                 if (failure) tracer.recordFailure(tc.function.name, failure.category, failure.doNotRetry, failure.count);
                 tracer.recordToolEnd(tc.function.name, content.length, !isErr, failure?.category);
-                if (!isErr) evidence.push(createEvidenceItem(tc.function.name, args, content));
+                if (!isErr) evidence.push(...createEvidenceItems(tc.function.name, args, content));
                 const useful = !isErr && content.length > 50;
                 toolBudget.recordResultUsefulness(useful);
                 const noProgressGuidance = useful || isErr ? null : failureController.recordNoProgress(tc.function.name, args, content);
@@ -1353,7 +1459,7 @@ async function callOpenAIWithTools(opts: ToolCallOptions): Promise<ToolCallResul
           return { toolCallId: tc.id, content };
         }
         tracer.recordToolEnd(tc.function.name, content.length, true);
-        evidence.push(createEvidenceItem(tc.function.name, args, content));
+        evidence.push(...createEvidenceItems(tc.function.name, args, content));
         const useful = content.length > 50;
         toolBudget.recordResultUsefulness(useful);
         const noProgressGuidance = useful ? null : failureController.recordNoProgress(tc.function.name, args, content);
@@ -1365,28 +1471,19 @@ async function callOpenAIWithTools(opts: ToolCallOptions): Promise<ToolCallResul
         return { toolCallId: tc.id, content: loopWarning ? `${loopWarning}\n\n${content}` : content };
       });
       const batchSafetyOpenAI = isBatchSafeForParallel(
-        toolCalls.map((tc): BatchToolCall => {
-          let parsed: Record<string, unknown> = {};
-          try { parsed = JSON.parse(tc.function.arguments) as Record<string, unknown>; } catch { /* keep empty */ }
-          return { name: tc.function.name, args: parsed };
-        }),
+        toolCalls.map((tc): BatchToolCall => ({ name: tc.function.name, args: parseToolArguments(tc.function.arguments).args })),
         opts.tools,
       );
       let pendingToolMessages: Array<{ toolCallId: string; content: string }>;
       try {
-        if (batchSafetyOpenAI.parallel) {
-          pendingToolMessages = await Promise.all(toolCallPromises);
-        } else {
-          pendingToolMessages = [];
-          for (const p of toolCallPromises) pendingToolMessages.push(await p);
-        }
+        pendingToolMessages = await runToolBatch(toolCallTasks, batchSafetyOpenAI.parallel);
       } catch (error) {
         if (error instanceof SessionYieldSignal) {
-          return buildYieldResult(error, { toolsUsed, tokensUsed, tokensIn, tokensOut });
+          return buildYieldResult(error, { toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens });
         }
         throw error;
       }
-      const budgetedToolMessages = enforceAggregateToolResultBudget(pendingToolMessages.map((result) => result.content));
+      const budgetedToolMessages = boundToolBatch(pendingToolMessages.map((result) => result.content), toolCalls.map((call) => call.function.name), opts);
       for (const [index, toolMessage] of pendingToolMessages.entries()) {
         messages.push({ role: "tool", tool_call_id: toolMessage.toolCallId, content: budgetedToolMessages[index] ?? toolMessage.content });
       }
@@ -1396,7 +1493,7 @@ async function callOpenAIWithTools(opts: ToolCallOptions): Promise<ToolCallResul
     // Fallback for unexpected finish reasons (length, content_filter, etc.) —
     // return whatever text we accumulated.
     const finalText = await finalizeToolLoopAnswer(opts, accumulatedText || "[No response]", evidence);
-    return { response: finalText, toolsUsed, tokensUsed, tokensIn, tokensOut, tracer };
+    return { response: finalText, toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens, tracer };
   }
 
   const remainingMs = deadline - Date.now();
@@ -1427,7 +1524,7 @@ async function callOpenAIWithTools(opts: ToolCallOptions): Promise<ToolCallResul
   });
   tracer.recordSynthesisComplete(Date.now() - synthStart, finalAnswer.length, evidence.length > 0);
   log.info(tracer.formatSummary(toolsUsed));
-  return { response: finalAnswer, toolsUsed, tokensUsed, tokensIn, tokensOut, tracer };
+  return { response: finalAnswer, toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens, tracer };
 }
 
 // ── Google Gemini ─────────────────────────────────────────────────────────────
@@ -1456,8 +1553,10 @@ async function callGeminiWithTools(opts: ToolCallOptions): Promise<ToolCallResul
   const evidence: EvidenceItem[] = [];
   const tracer = opts.tracer ?? new ToolTracer(opts.channelSessionId, opts.agentId, opts.provider, opts.modelId);
   let latestToolOutput = "";
+  let emptyRoundRetried = false;
   let tokensIn = 0;
   let tokensOut = 0;
+  let cachedTokens = 0;
   let tokensUsed = 0;
   const contextEngine = getContextEngine();
   const compactOpts: CompactOpts = {
@@ -1481,7 +1580,7 @@ async function callGeminiWithTools(opts: ToolCallOptions): Promise<ToolCallResul
     const tokensIn = usage?.promptTokenCount ?? 0;
     const tokensOut = usage?.candidatesTokenCount ?? usage?.responseTokenCount ?? 0;
     const tokensUsed = usage?.totalTokenCount ?? (tokensIn + tokensOut);
-    return { tokensIn, tokensOut, tokensUsed };
+    return { tokensIn, tokensOut, tokensUsed, cachedTokens: readCachedInputTokens(usage) };
   };
 
   type GemFunctionCall = {
@@ -1510,6 +1609,7 @@ async function callGeminiWithTools(opts: ToolCallOptions): Promise<ToolCallResul
           systemInstruction: `${opts.systemPrompt}\n\nAll necessary tools have already finished. Do not call tools again.`,
           maxOutputTokens: opts.maxTokens,
           ...(opts.temperature != null ? { temperature: opts.temperature } : {}),
+          ...(opts.signal ? { abortSignal: opts.signal } : {}),
         },
       });
       let text = "";
@@ -1527,6 +1627,8 @@ async function callGeminiWithTools(opts: ToolCallOptions): Promise<ToolCallResul
       tokensIn += usage.tokensIn;
       tokensOut += usage.tokensOut;
       tokensUsed += usage.tokensUsed;
+      cachedTokens += usage.cachedTokens;
+      recordModelCall({ label: "tools:gemini", tokensIn: usage.tokensIn, tokensOut: usage.tokensOut, cachedTokens: usage.cachedTokens });
       text = text.trim();
       const draft =
         text ||
@@ -1538,6 +1640,7 @@ async function callGeminiWithTools(opts: ToolCallOptions): Promise<ToolCallResul
         tokensUsed,
         tokensIn,
         tokensOut,
+        cachedTokens,
         tracer,
       };
     } catch (error) {
@@ -1548,6 +1651,7 @@ async function callGeminiWithTools(opts: ToolCallOptions): Promise<ToolCallResul
         tokensUsed,
         tokensIn,
         tokensOut,
+        cachedTokens,
         tracer,
       };
     }
@@ -1612,7 +1716,7 @@ async function callGeminiWithTools(opts: ToolCallOptions): Promise<ToolCallResul
       executedToolCalls.push({ id: callId, name, args, result: "" });
       slots.push({ callId, name, args, resultIndex });
     }
-    const callPromises = slots.map(async (slot) => {
+    const callTasks = slots.map((slot) => async () => {
       throwIfToolCallAborted(opts.signal);
       if (!toolByName.has(slot.name)) {
         const content = `[Tool blocked: ${slot.name}] This tool was not declared in the current Gemini toolset. Use collected evidence instead.`;
@@ -1657,7 +1761,7 @@ async function callGeminiWithTools(opts: ToolCallOptions): Promise<ToolCallResul
         return { callId: slot.callId, name: slot.name, content, resultIndex: slot.resultIndex };
       }
       tracer.recordToolEnd(slot.name, content.length, true);
-      evidence.push(createEvidenceItem(slot.name, slot.args, content));
+      evidence.push(...createEvidenceItems(slot.name, slot.args, content));
       const useful = content.length > 50;
       toolBudget.recordResultUsefulness(useful);
       const noProgressGuidance = useful ? null : failureController.recordNoProgress(slot.name, slot.args, content);
@@ -1679,14 +1783,8 @@ async function callGeminiWithTools(opts: ToolCallOptions): Promise<ToolCallResul
       slots.map((s): BatchToolCall => ({ name: s.name, args: s.args })),
       opts.tools,
     );
-    let allResults: Awaited<typeof callPromises[number]>[];
-    if (batchSafetyGemini.parallel) {
-      allResults = await Promise.all(callPromises);
-    } else {
-      allResults = [];
-      for (const p of callPromises) allResults.push(await p);
-    }
-    const budgetedGeminiResults = enforceAggregateToolResultBudget(allResults.map((result) => result.content));
+    const allResults = await runToolBatch(callTasks, batchSafetyGemini.parallel);
+    const budgetedGeminiResults = boundToolBatch(allResults.map((result) => result.content), allResults.map((result) => result.name), opts);
     const parts = [];
     for (const [index, result] of allResults.entries()) {
       const content = budgetedGeminiResults[index] ?? result.content;
@@ -1718,14 +1816,18 @@ async function callGeminiWithTools(opts: ToolCallOptions): Promise<ToolCallResul
         maximumRemoteCalls: 0,
       },
       ...(opts.temperature != null ? { temperature: opts.temperature } : {}),
+      // Chat-level, because a per-message config replaces this one instead of adding to it.
+      ...(opts.signal ? { abortSignal: opts.signal } : {}),
     },
   });
 
+  const lastGeminiSend: { current: { params: Parameters<typeof chat.sendMessageStream>[0]; emitText: boolean } | null } = { current: null };
   const sendGeminiStream = async (
     params: Parameters<typeof chat.sendMessageStream>[0],
     emitText: boolean,
   ): Promise<GeminiTurnResponse> => {
     throwIfToolCallAborted(opts.signal);
+    lastGeminiSend.current = { params, emitText };
     const stream = await chat.sendMessageStream(params);
     let text = "";
     let usageMetadata: GeminiTurnResponse["usageMetadata"];
@@ -1752,7 +1854,7 @@ async function callGeminiWithTools(opts: ToolCallOptions): Promise<ToolCallResul
     response = await sendGeminiStream({ message: opts.userMessage }, true);
   } catch (error) {
     if (error instanceof SessionYieldSignal) {
-      return buildYieldResult(error, { toolsUsed, tokensUsed, tokensIn, tokensOut });
+      return buildYieldResult(error, { toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens });
     }
     throw error;
   }
@@ -1769,7 +1871,7 @@ async function callGeminiWithTools(opts: ToolCallOptions): Promise<ToolCallResul
         evidence,
       });
       log.info(tracer.formatSummary(toolsUsed));
-      return { response: synthesis, toolsUsed, tokensUsed, tokensIn, tokensOut, tracer };
+      return { response: synthesis, toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens, tracer };
     }
     if (toolsUsed.length > 0 && Date.now() > deadline - synthReserveMs) {
       tracer.recordSynthesisStart(evidence.length, Math.max(0, deadline - Date.now()), "synthesis reserve reached");
@@ -1783,16 +1885,34 @@ async function callGeminiWithTools(opts: ToolCallOptions): Promise<ToolCallResul
       });
       tracer.recordSynthesisComplete(Date.now() - synthStart, synthesis.length, evidence.length > 0);
       log.info(tracer.formatSummary(toolsUsed));
-      return { response: synthesis, toolsUsed, tokensUsed, tokensIn, tokensOut, tracer };
+      return { response: synthesis, toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens, tracer };
     }
 
     const usage = readGeminiUsage(response.usageMetadata);
     tokensIn += usage.tokensIn;
     tokensOut += usage.tokensOut;
     tokensUsed += usage.tokensUsed;
+    cachedTokens += usage.cachedTokens;
+    recordModelCall({ label: "tools:gemini", tokensIn: usage.tokensIn, tokensOut: usage.tokensOut, cachedTokens: usage.cachedTokens });
 
     const text = response.text?.trim() || "";
     const functionCalls = (response.functionCalls ?? []) as GemFunctionCall[];
+    const geminiRetrySend = lastGeminiSend.current;
+    if (!emptyRoundRetried && geminiRetrySend && isEmptyRoundWorthRetrying({ text, toolCallCount: functionCalls.length, stopReason: null })) {
+      // The chat keeps only valid turns, so sending the same message again repeats this round.
+      emptyRoundRetried = true;
+      log.warn("Model returned an empty round; re-requesting it once", { provider: opts.provider, modelId: opts.modelId });
+      try {
+        response = await sendGeminiStream(geminiRetrySend.params, geminiRetrySend.emitText);
+      } catch (error) {
+        if (error instanceof SessionYieldSignal) {
+          return buildYieldResult(error, { toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens });
+        }
+        throw error;
+      }
+      i -= 1; // the retry does not use up a tool round
+      continue;
+    }
     if (functionCalls.length === 0) {
       const draft =
         text ||
@@ -1806,6 +1926,7 @@ async function callGeminiWithTools(opts: ToolCallOptions): Promise<ToolCallResul
         tokensUsed,
         tokensIn,
         tokensOut,
+        cachedTokens,
         tracer,
       };
     }
@@ -1829,7 +1950,7 @@ async function callGeminiWithTools(opts: ToolCallOptions): Promise<ToolCallResul
       }, true);
     } catch (error) {
       if (error instanceof SessionYieldSignal) {
-        return buildYieldResult(error, { toolsUsed, tokensUsed, tokensIn, tokensOut });
+        return buildYieldResult(error, { toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens });
       }
       if (latestToolOutput && String(error).includes("thought_signature")) {
         return finalizeFromToolOutput();
@@ -1869,6 +1990,7 @@ async function callGeminiWithTools(opts: ToolCallOptions): Promise<ToolCallResul
     tokensUsed,
     tokensIn,
     tokensOut,
+    cachedTokens,
     tracer,
   };
 }
@@ -1888,8 +2010,10 @@ async function callOpenAIResponsesWithTools(opts: ToolCallOptions): Promise<Tool
   let tokensUsed = 0;
   let tokensIn = 0;
   let tokensOut = 0;
+  let cachedTokens = 0;
   let previousResponseId: string | null = null;
   let latestToolOutput = "";
+  let emptyRoundRetried = false;
   let input: Array<
     | {
         type: "message";
@@ -1930,7 +2054,7 @@ async function callOpenAIResponsesWithTools(opts: ToolCallOptions): Promise<Tool
         fastMode: opts.fastMode, agentId: opts.agentId, channelSessionId: opts.channelSessionId,
         accumulatedMessages: [],
       });
-      return { response: synthesis, toolsUsed, tokensUsed, tokensIn, tokensOut };
+      return { response: synthesis, toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens };
     }
     const res: OpenAI.Responses.Response = await client.responses.create({
       model: modelId,
@@ -1948,11 +2072,33 @@ async function callOpenAIResponsesWithTools(opts: ToolCallOptions): Promise<Tool
     tokensIn += res.usage?.input_tokens ?? 0;
     tokensOut += res.usage?.output_tokens ?? 0;
     tokensUsed += res.usage?.total_tokens ?? 0;
+    cachedTokens += readCachedInputTokens(res.usage);
+    recordModelCall({
+      label: "tools:responses",
+      tokensIn: res.usage?.input_tokens ?? 0,
+      tokensOut: res.usage?.output_tokens ?? 0,
+      cachedTokens: readCachedInputTokens(res.usage),
+    });
 
     const functionCalls = res.output.filter(
       (item): item is OpenAI.Responses.ResponseFunctionToolCall => item.type === "function_call",
     );
     const text = res.output_text?.trim() ?? "";
+
+    if (!emptyRoundRetried) {
+      const responseStopReason = res.status === "completed"
+        ? "stop"
+        : res.status === "incomplete" && res.incomplete_details?.reason === "max_output_tokens"
+          ? "length"
+          : "other";
+      if (isEmptyRoundWorthRetrying({ text, toolCallCount: functionCalls.length, stopReason: responseStopReason })) {
+        // The request state (input and previous response id) is unchanged, so this repeats the round.
+        emptyRoundRetried = true;
+        log.warn("Model returned an empty round; re-requesting it once", { provider: opts.provider, modelId: opts.modelId, status: res.status });
+        i -= 1; // the retry does not use up a tool round
+        continue;
+      }
+    }
 
     if (functionCalls.length === 0) {
       const draft =
@@ -1967,6 +2113,7 @@ async function callOpenAIResponsesWithTools(opts: ToolCallOptions): Promise<Tool
         tokensUsed,
         tokensIn,
         tokensOut,
+        cachedTokens,
       };
     }
 
@@ -1974,29 +2121,23 @@ async function callOpenAIResponsesWithTools(opts: ToolCallOptions): Promise<Tool
     input = [];
 
     for (const functionCall of functionCalls) {
-      let args: Record<string, unknown> = {};
-      try {
-        args = JSON.parse(functionCall.arguments) as Record<string, unknown>;
-      } catch {
-        // Ignore malformed function args and execute with empty input.
-      }
-      opts.onToolCall?.(functionCall.name, args);
+      const parsedCall = parseToolArguments(functionCall.arguments);
+      if (parsedCall.malformed) continue;
+      opts.onToolCall?.(functionCall.name, parsedCall.args);
       toolsUsed.push(functionCall.name);
     }
-    const fnCallPromises = functionCalls.map(async (functionCall) => {
+    const fnCallTasks = functionCalls.map((functionCall) => async () => {
       throwIfToolCallAborted(opts.signal);
-      let args: Record<string, unknown> = {};
-      try {
-        args = JSON.parse(functionCall.arguments) as Record<string, unknown>;
-      } catch {
-        // Ignore malformed function args and execute with empty input.
+      const { args, malformed } = parseToolArguments(functionCall.arguments);
+      if (malformed) {
+        return { callId: functionCall.call_id, content: formatMalformedToolCall(functionCall.name) };
       }
       if (failureController.isBlocked(functionCall.name, args)) {
         return { callId: functionCall.call_id, content: `[Tool blocked: ${functionCall.name}] This exact call was previously blocked or failed repeatedly. Use collected evidence instead.` };
       }
       const content = await executeToolWithTimeout(functionCall.name, args, opts, failureController);
       const isErr = /^\[Tool (failed|blocked|budget)/.test(content.trim());
-      if (!isErr) evidence.push(createEvidenceItem(functionCall.name, args, content));
+      if (!isErr) evidence.push(...createEvidenceItems(functionCall.name, args, content));
       const noProgressGuidance = !isErr && content.length <= 50
         ? failureController.recordNoProgress(functionCall.name, args, content)
         : null;
@@ -2005,29 +2146,20 @@ async function callOpenAIResponsesWithTools(opts: ToolCallOptions): Promise<Tool
       return { callId: functionCall.call_id, content: loopWarning ? `${loopWarning}\n\n${presentedContent}` : presentedContent };
     });
     const batchSafetyResponses = isBatchSafeForParallel(
-      functionCalls.map((fc): BatchToolCall => {
-        let parsed: Record<string, unknown> = {};
-        try { parsed = JSON.parse(fc.arguments) as Record<string, unknown>; } catch { /* keep empty */ }
-        return { name: fc.name, args: parsed };
-      }),
+      functionCalls.map((fc): BatchToolCall => ({ name: fc.name, args: parseToolArguments(fc.arguments).args })),
       opts.tools,
     );
     let pendingFunctionOutputs: Array<{ callId: string; content: string }>;
     try {
-      if (batchSafetyResponses.parallel) {
-        pendingFunctionOutputs = await Promise.all(fnCallPromises);
-      } else {
-        pendingFunctionOutputs = [];
-        for (const p of fnCallPromises) pendingFunctionOutputs.push(await p);
-      }
+      pendingFunctionOutputs = await runToolBatch(fnCallTasks, batchSafetyResponses.parallel);
     } catch (error) {
       if (error instanceof SessionYieldSignal) {
-        return buildYieldResult(error, { toolsUsed, tokensUsed, tokensIn, tokensOut });
+        return buildYieldResult(error, { toolsUsed, tokensUsed, tokensIn, tokensOut, cachedTokens });
       }
       throw error;
     }
 
-    const budgetedFunctionOutputs = enforceAggregateToolResultBudget(pendingFunctionOutputs.map((result) => result.content));
+    const budgetedFunctionOutputs = boundToolBatch(pendingFunctionOutputs.map((result) => result.content), functionCalls.map((call) => call.name), opts);
     for (const [index, pendingOutput] of pendingFunctionOutputs.entries()) {
       const toolResult = budgetedFunctionOutputs[index] ?? pendingOutput.content;
       latestToolOutput = toolResult;
@@ -2051,6 +2183,7 @@ async function callOpenAIResponsesWithTools(opts: ToolCallOptions): Promise<Tool
     tokensUsed,
     tokensIn,
     tokensOut,
+    cachedTokens,
   };
 }
 
@@ -2148,11 +2281,19 @@ async function dispatchToProvider(opts: ToolCallOptions): Promise<ToolCallResult
   return callOpenAIWithTools(resolvedOpts);
 }
 
+/** True when a tool result string reports a failed call rather than tool output. */
+export function isToolFailureOutput(result: string): boolean {
+  return /^(?:Unknown tool|Tool failed|Error executing tool|Failed to execute tool|Tool error:|Error reading\s|Error:\s)/i.test(String(result ?? "").trim());
+}
+
 export async function callWithTools(opts: ToolCallOptions): Promise<ToolCallResult> {
-  throwIfToolCallAborted(opts.signal);
+  // Inside a WebChat turn, Stop reaches the loop even when the caller passed no signal.
+  const signal = opts.signal ?? getTurnAbortSignal();
+  throwIfToolCallAborted(signal);
   const toolRuntimeSessionId = opts.toolRuntimeSessionId ?? crypto.randomBytes(8).toString("hex");
   let resolvedOpts: ToolCallOptions = {
     ...opts,
+    signal,
     provider: normalizeProviderId(opts.provider) ?? opts.provider.trim().toLowerCase(),
     modelId: resolveModelAlias(opts.modelId),
     toolRuntimeSessionId,

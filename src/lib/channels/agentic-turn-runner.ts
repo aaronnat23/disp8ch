@@ -1,4 +1,5 @@
 import type { AgenticMode } from "@/lib/channels/agentic-routing-policy";
+import { runWithTurnSignal, throwIfTurnCancelled } from "@/lib/agents/turn-usage-meter";
 import { executeTool, TOOL_CATALOG, type ToolDefinition } from "@/lib/engine/tools";
 import type { ModelLedLane } from "@/lib/channels/model-led-context";
 import { buildDesignStudioSystemPromptSuffix } from "@/lib/channels/design-studio-system-prompt";
@@ -922,7 +923,7 @@ async function recoverDesignStudioCreation(params: {
  * and answers with citations. Evidence plan, coverage verification, and
  * continuation loop ensure completeness before finalizing.
  */
-export async function runAgenticTurn(params: {
+type AgenticTurnParams = {
   message: string;
   sessionId: string;
   agentId: string;
@@ -937,7 +938,19 @@ export async function runAgenticTurn(params: {
   onToken?: EmitFn;
   onToolCall?: (name: string, args: Record<string, unknown>) => void;
   onToolResult?: (name: string, ok: boolean, output: string) => void;
-}): Promise<AgenticTurnResult> {
+  /**
+   * Stops the turn: every model request and tool start beneath it sees this signal, and the
+   * runtime checks it between phases. The caller then ends the turn as cancelled.
+   */
+  signal?: AbortSignal;
+};
+
+export async function runAgenticTurn(params: AgenticTurnParams): Promise<AgenticTurnResult> {
+  return runWithTurnSignal(params.signal, () => runAgenticTurnInner(params));
+}
+
+async function runAgenticTurnInner(params: AgenticTurnParams): Promise<AgenticTurnResult> {
+  throwIfTurnCancelled(params.signal);
   const config = MODE_CONFIGS[params.mode];
   if (!config) {
     return {
@@ -1241,6 +1254,7 @@ export async function runAgenticTurn(params: {
   const asyncDelegationDispatches: NonNullable<ReturnType<typeof parseAsyncDelegationDispatch>>[] = [];
   const universalResult = await runUniversalAgenticRuntime({
     message: params.message,
+    signal: params.signal,
     conversationContext,
     sessionId: params.sessionId,
     agentId: params.agentId,

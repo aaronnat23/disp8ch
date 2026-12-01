@@ -1,5 +1,6 @@
 import type { ModelProvider } from "@/types/model";
 import fs from "node:fs/promises";
+import { runWithTurnSignal, throwIfTurnCancelled } from "@/lib/agents/turn-usage-meter";
 import path from "node:path";
 import { executeTool, type ToolDefinition } from "@/lib/engine/tools";
 import type { ModelLedLane } from "@/lib/channels/model-led-context";
@@ -26,18 +27,42 @@ import {
   type UniversalEvidenceDossier,
 } from "@/lib/channels/universal-evidence-dossier";
 import {
+  asksForPreciseAnswer,
+  precisionPassWillRun,
   shouldRunSynthesizer,
   runFinalSynthesizer,
   stripUnrequestedUnixVerificationSection,
 } from "@/lib/channels/universal-final-synthesizer";
 import { createEvidenceBudget, formatEvidenceBudgetForPrompt } from "@/lib/channels/evidence-budgeter";
-import { asksForBriefResponse, formatAnswerShapeForPrompt, inferUniversalAnswerShape } from "@/lib/channels/universal-answer-shape";
-import { createToolBudgetPolicy } from "@/lib/channels/tool-budget";
+import { isRepoFactLookupRequest } from "@/lib/channels/repo-lookup-intent";
+import { asksForBriefResponse, formatAnswerShapeForPrompt, inferUniversalAnswerShape, normalizeRequestedSectionHeadings } from "@/lib/channels/universal-answer-shape";
+import { dropFindingsNamingMissingFiles, evidencePaths, stripUnbackedFileClaims } from "@/lib/channels/file-citation-guard";
 import {
+  applyCapabilityVerdictRepair,
+  buildCapabilityVerdictRepairPrompt,
+  findCapabilityVerdictContradiction,
+  type CapabilityVerdictContradiction,
+} from "@/lib/channels/capability-verdict-consistency";
+import { createToolBudgetPolicy } from "@/lib/channels/tool-budget";
+import { asksForOfficialSourcesOnly, OFFICIAL_SOURCES_ONLY_GUIDANCE } from "@/lib/channels/source-scope";
+import { linkBareSourceMentions, sourceListLine, uncitedSourcesToList } from "@/lib/channels/research-source-list";
+import { dropLeadInLine, repairKeepsTheAnswer } from "@/lib/channels/answer-shape-repair";
+import {
+  buildFinalSynthesisInstructions,
   detectSynthesisContract,
+  hasFactInferenceUnknownSeparation,
   validateFinalSynthesisShape,
   type FinalSynthesisContract,
+  type FinalSynthesisContractType,
 } from "@/lib/channels/final-synthesis-contract";
+
+/** Contracts whose instructions assume evidence was gathered (verdict lines, file citations, links). */
+const CONTRACTS_NEEDING_GATHERED_EVIDENCE = new Set<FinalSynthesisContractType>([
+  "repo_audit",
+  "repo_lookup",
+  "web_research",
+  "capability_audit",
+]);
 import {
   asksForRepoNativeVerificationCommands,
   formatRepoCriterionAuditGuidance,
@@ -97,6 +122,8 @@ export type UniversalAgenticRunInput = {
   onToken?: EmitFn;
   onToolCall?: (name: string, args: Record<string, unknown>) => void;
   onToolResult?: (name: string, ok: boolean, output: string) => void;
+  /** Stops the run. Checked at every phase change and passed to every model request. */
+  signal?: AbortSignal;
 };
 
 export type UniversalAgenticRunResult = {
@@ -188,6 +215,58 @@ async function repairFinalSynthesisContract(input: {
   }
 }
 
+async function repairCapabilityVerdictLines(input: {
+  provider: string;
+  modelId: string;
+  apiKey: string;
+  baseUrl?: string;
+  answer: string;
+  contradiction: CapabilityVerdictContradiction;
+}): Promise<string | null> {
+  try {
+    const prompt = buildCapabilityVerdictRepairPrompt(input.answer, input.contradiction);
+    const result = await callModel({
+      provider: input.provider as ModelProvider,
+      modelId: input.modelId,
+      apiKey: input.apiKey,
+      baseUrl: input.baseUrl,
+      systemPrompt: prompt.systemPrompt,
+      userMessage: prompt.userMessage,
+      maxTokens: 700,
+      temperature: 0,
+    });
+    return applyCapabilityVerdictRepair(input.answer, input.contradiction, result.response || "");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Adds the tool loop's draft check (unverified URLs or paths, unsupported claims) to the review notes
+ * the final rewrite reads, so the one rewrite fixes them. Without a critic report (the precision pass
+ * skips the critic) a neutral report carries them, so they never make the draft look weak.
+ */
+function withLoopDraftIssues(
+  report: UniversalCriticReport | null,
+  loopIssues: { issues: string[]; repairInstruction: string } | null,
+): UniversalCriticReport | null {
+  if (!loopIssues || loopIssues.issues.length === 0) return report;
+  const finding = `Draft check: ${loopIssues.issues.join(", ")}`;
+  const base: UniversalCriticReport = report ?? {
+    decision: "finalize",
+    confidence: "medium",
+    scores: { directness: 3, grounding: 3, evidenceCoverage: 3, sourceQuality: 3, actionability: 3, uncertaintyHandling: 3, conciseEnough: 3 },
+    findings: [],
+    missingEvidence: [],
+    nextActions: [],
+  };
+  return {
+    ...base,
+    findings: [...base.findings, finding],
+    repairInstruction: [base.repairInstruction, loopIssues.repairInstruction].filter(Boolean).join(" "),
+  };
+}
+
 function moveNoMutationDisclaimerAfterVerdict(answer: string, contract: FinalSynthesisContract): string {
   if (contract.type === "workflow_review") return answer;
   const lines = String(answer || "").split(/\n/);
@@ -218,6 +297,10 @@ function ensureProofSplitLabels(answer: string, contract: FinalSynthesisContract
   if (contract.type !== "repo_audit" && contract.type !== "web_research") return answer;
   const text = String(answer || "").trim();
   if (/\bproven\b/i.test(text) && /\binferred\b/i.test(text) && /\bunknown\b/i.test(text)) return text;
+  // An answer that already separates its facts, its inference or recommendation, and its unknowns in
+  // its own (or the user's) words ("Proven protections" / "Recommendation:" / "Residual gaps") does
+  // not get the generic labels appended.
+  if (hasFactInferenceUnknownSeparation(text)) return text;
   const appendix = contract.type === "repo_audit"
     ? [
         "Evidence Split",
@@ -584,7 +667,7 @@ function externalDossierSources(dossier: UniversalEvidenceDossier): Array<{ labe
 function appendSourceEvidenceAppendix(answer: string, dossier: UniversalEvidenceDossier): string {
   const urls = externalDossierSources(dossier).slice(0, 6);
   if (urls.length === 0 || hasExternalWebUrl(answer)) return answer;
-  const evidenceLines = urls.map((source) => `- ${source.label}: ${source.url}`);
+  const evidenceLines = urls.map(sourceListLine);
   return [
     answer.trim(),
     "### Evidence URLs",
@@ -593,10 +676,11 @@ function appendSourceEvidenceAppendix(answer: string, dossier: UniversalEvidence
   ].join("\n");
 }
 
+/** Adds a References list of gathered sources the answer did not link (see uncitedSourcesToList). */
 function appendSourceReferenceIndex(answer: string, dossier: UniversalEvidenceDossier): string {
-  const sources = externalDossierSources(dossier).slice(0, 8);
-  if (sources.length === 0 || /\breferences?\s*:/i.test(answer)) return answer;
-  const sourceLines = sources.map((source) => `- ${source.label}: ${source.url}`);
+  const sources = uncitedSourcesToList(answer, externalDossierSources(dossier)).slice(0, 8);
+  if (sources.length === 0) return answer;
+  const sourceLines = sources.map(sourceListLine);
   return [
     answer.trim(),
     "### References:",
@@ -664,6 +748,7 @@ function buildSystemPrompt(input: {
           "- Do not promote an exact model, version, package, installer, benchmark, or configuration as the primary recommendation unless the gathered evidence directly supports that exact item; otherwise recommend the verified class of option and label exact examples as unverified.",
         ].join("\n")
       : "",
+    asksForOfficialSourcesOnly(input.userMessage) ? OFFICIAL_SOURCES_ONLY_GUIDANCE : "",
     input.repoCriterionAudit ? formatRepoCriterionAuditGuidance() : "",
     input.repoNativeCommandRequest && !input.repoCriterionAudit ? formatRepoNativeCommandGuidance() : "",
     input.safety.allowFileWrites ? CODE_EDIT_SAFETY_HINT : "",
@@ -1020,6 +1105,8 @@ function answerIsTooThinForRichEvidence(answer: string, dossier: UniversalEviden
   const richRepo = dossier.coverage.repo >= 8 || dossier.sourceMap.filter((s) => s.filePath).length >= 6;
   if (!richWeb && !richRepo) return false;
   if (asksForBriefResponse(dossier.request)) return false;
+  // A direct repository fact lookup is supposed to be short, however many files were searched.
+  if (isRepoFactLookupRequest(dossier.request)) return false;
   const minChars = richRepo ? 4500 : 3800;
   if (answer.length < minChars) return true;
   if (originalLength >= 7000 && answer.length < originalLength * 0.45) return true;
@@ -1130,10 +1217,24 @@ async function repairTruncatedAnswer(input: {
 }
 
 export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput): Promise<UniversalAgenticRunResult> {
+  // The planner, critic, repairs and synthesizer all run beneath this, so they see the signal.
+  return runWithTurnSignal(input.signal, () => runUniversalAgenticRuntimeInner(input));
+}
+
+async function runUniversalAgenticRuntimeInner(input: UniversalAgenticRunInput): Promise<UniversalAgenticRunResult> {
+  throwIfTurnCancelled(input.signal);
   const singleFileCodeProposal = await maybeRunSingleFileCodeProposal(input);
   if (singleFileCodeProposal) return singleFileCodeProposal;
   const modelMessage = input.conversationContext?.trim() || input.message;
+  // Several phases below are single model calls with no text to stream. Naming each
+  // one keeps a long turn from looking stalled, or finished while it is still working.
+  const reportPhase = (phase: string, label: string) => {
+    // Every phase change is a point where a stopped turn ends, before more work starts.
+    throwIfTurnCancelled(input.signal);
+    input.onToken?.("stream:status", { phase, label });
+  };
 
+  reportPhase("plan", "Planning the investigation…");
   const planResult = await createUniversalInvestigationPlan({
     message: modelMessage,
     provider: input.provider,
@@ -1190,7 +1291,7 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
     maxTotalToolCalls: Math.min(baseToolBudget.maxTotalToolCalls, initialMaxToolCalls),
     maxByTool: { ...baseToolBudget.maxByTool },
   };
-  const systemPrompt = buildSystemPrompt({
+  const buildRuntimeSystemPrompt = (contractInstructions: string) => buildSystemPrompt({
     plan,
     safety: input.safety,
     userMessage: input.message,
@@ -1198,7 +1299,7 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
       input.modeSystemHint,
       formatAnswerShapeForPrompt(answerShape),
       formatEvidenceBudgetForPrompt(evidenceBudget),
-      finalSynthesisContract.instructions,
+      contractInstructions,
       repoSecurityAudit ? formatRepoSecurityAuditGuidance() : "",
       workflowInventoryReview ? formatWorkflowInventoryReviewGuidance() : "",
     ].filter(Boolean).join("\n\n"),
@@ -1206,6 +1307,7 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
     repoCriterionAudit,
     repoNativeCommandRequest,
   });
+  const systemPrompt = buildRuntimeSystemPrompt(finalSynthesisContract.instructions);
 
   const dossier = createEvidenceDossier(input.message, plan.taskSummary);
   const toolResults: Array<{ name: string; ok: boolean; preview: string }> = [];
@@ -1279,10 +1381,27 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
     output = `${output}\nTemporary probe cleanup: ${cleanup}.`;
     onToolResult("browser_action", ok, output);
     preflightToolsUsed.push("browser_action");
+    // Say plainly what the probe is: the app's own browser tool, the same one agents and workflows call
+    // (browser_screenshot is an alias of it). A model that read "local Playwright launch" concluded the
+    // probe bypassed the app and called a working capability "conditional".
     preflightEvidenceBlocks.push([
-      "Pre-collected bounded local browser-capture proof. This checks only local Playwright launch/screenshot callability; it does not prove external navigation, messaging, or paid-provider availability:",
+      ok
+        ? "Pre-collected live proof: the runtime called the app's own `browser_action` tool (the tool agents and workflows use; `browser_screenshot` is an alias of it) with action=screenshot, and it saved a screenshot. Browser screenshot capture is therefore callable now on this machine through the app, with no endpoint or key. Tools are dispatched by name, so there is no separate exported `browser_screenshot` function to look for. This does not prove navigation to external sites, messaging, or paid-provider availability:"
+        : "Pre-collected live check: the runtime called the app's own `browser_action` tool with action=screenshot and it did not save a screenshot, so browser screenshot capture is not callable now on this machine. Result:",
       output.slice(0, 3000),
     ].join("\n"));
+    // The app's capability state for the same capability, so the answer can cite app state too.
+    try {
+      const { getCapabilityState } = await import("@/lib/capabilities/capability-state");
+      const browser = (await getCapabilityState()).capabilities.browser_automation;
+      if (browser) {
+        preflightEvidenceBlocks.push(
+          `App capability state (src/lib/capabilities/capability-state.ts) for browser_automation: implemented=${browser.implemented}, configured=${browser.configured}, ready=${browser.ready}, source=${browser.source}. ${browser.reason}`,
+        );
+      }
+    } catch {
+      // Capability state is supporting evidence only; the live probe above stands on its own.
+    }
   }
   if (boundedCapabilityStatusAudit && input.tools.some((tool) => tool.name === "search_files")) {
     const pattern = capabilitySearchPattern(input.message);
@@ -1492,13 +1611,18 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
     !repoCriterionAudit &&
     !workflowInventoryReview;
   if (synthesisOnlyTurn) {
+    // No evidence is gathered on this path, so a contract built around gathered evidence (an audit
+    // verdict line, source links, file citations) does not apply; the general contract does.
+    const directSystemPrompt = CONTRACTS_NEEDING_GATHERED_EVIDENCE.has(finalSynthesisContract.type)
+      ? buildRuntimeSystemPrompt(buildFinalSynthesisInstructions({ type: "general" }))
+      : systemPrompt;
     const direct = await streamModel({
       provider: input.provider as ModelProvider,
       modelId: input.modelId,
       apiKey: input.apiKey,
       baseUrl: input.baseUrl ?? undefined,
       systemPrompt: [
-        systemPrompt,
+        directSystemPrompt,
         "No evidence tools apply to this request. Answer directly from the conversation context and honest general knowledge, state uncertainty explicitly, and do not fabricate session evidence.",
         "For a detailed structured deliverable, cover every requested section completely before adding optional detail. Keep the response within roughly 3,000 words so it ends cleanly inside the token budget.",
       ].join("\n\n"),
@@ -1595,7 +1719,14 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
   const maxModelToolCalls = Math.max(0, initialMaxToolCalls - preflightToolsUsed.length);
   const runtimeRequiresToolUse = workflowInventoryReview || repoSecurityAudit || maxModelToolCalls === 0 ? false : input.requireToolUse;
 
+  let loopDraftIssues: { issues: string[]; repairInstruction: string } | null = null;
+  const finalRewriteCertain = !computerUseTurn && (
+    asksForPreciseAnswer(input.message, finalSynthesisContract.type) ||
+    shouldApplyResearchSourceLens(input.message, plan, dossier)
+  );
+  reportPhase("evidence", runtimeTools.length > 0 ? "Gathering evidence…" : "Working on the answer…");
   let result = await callWithTools({
+    signal: input.signal,
     provider: input.provider as ModelProvider,
     modelId: input.modelId,
     apiKey: input.apiKey,
@@ -1610,6 +1741,13 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
     requireToolUse: runtimeRequiresToolUse,
     modelLedLane: input.modelLedLane,
     accuracyMode: "thorough",
+    // The final pass below rewrites this draft anyway when it is an exact lookup or count (the
+    // precision pass, once a file was read) or broad web research (the research source lens, which
+    // the plan already decides), so the tool loop's own polish rewrite would be a second one.
+    deferFinalRewrite: finalRewriteCertain,
+    onDeferredDraftIssues: (issues, repairInstruction) => {
+      loopDraftIssues = { issues, repairInstruction };
+    },
     maxExpandedToolBudget: maxModelToolCalls,
     toolBudget: runtimeToolBudget,
     agentId: input.agentId,
@@ -1633,7 +1771,16 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
   let sameAgentPostFreshRepairAttempts = 0;
   let runtimeManagedProbeAttempts = 0;
   const criticReports: UniversalCriticReport[] = [];
-  const continuationCap = computerUseTurn
+  // An exact repository lookup or count that already read file text is re-checked against that text
+  // by the final precision pass, so the critic would add a model call without changing the outcome.
+  // Capability audits, research and repo audits keep the critic.
+  const criticSkippedForPrecisionPass = !computerUseTurn && precisionPassWillRun({
+    message: input.message,
+    contractType: finalSynthesisContract.type,
+    dossier,
+    draft: answer,
+  });
+  const continuationCap = computerUseTurn || criticSkippedForPrecisionPass
     ? 0
     : Math.min(
       continuationBudgetFor(plan, input.taskHints, input.message),
@@ -1644,6 +1791,7 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
   while (continuationCount < continuationCap) {
     const effectiveMaxToolCalls = initialMaxToolCalls;
     const remainingToolBudget = Math.max(0, effectiveMaxToolCalls - toolsUsed.length);
+    reportPhase("review", "Checking the draft against your request…");
     const critic = await critiqueUniversalAgenticAnswer({
       message: modelMessage,
       provider: input.provider,
@@ -1658,10 +1806,17 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
       remainingToolBudget,
       dossier,
     });
+    // A review note that names a workspace file which does not exist is dropped: it must not send the
+    // continuation after a phantom path or reach the final rewrite as if it were evidence.
+    const workspaceRootForCritic = input.workspacePath || process.cwd();
+    critic.findings = dropFindingsNamingMissingFiles(critic.findings, workspaceRootForCritic);
+    critic.missingEvidence = dropFindingsNamingMissingFiles(critic.missingEvidence, workspaceRootForCritic);
+    critic.nextActions = dropFindingsNamingMissingFiles(critic.nextActions, workspaceRootForCritic);
     criticReports.push(critic);
     if (critic.decision !== "continue" || remainingToolBudget <= 0) break;
 
     continuationCount++;
+    reportPhase("evidence", "Filling the gaps the review found…");
     const dossierSummary = summarizeDossierForCritic(dossier, { maxItems: 14, maxChars: 2200 });
     const continuationPrompt = [
       "The draft answer is not complete enough yet. Continue from the current evidence rather than restarting.",
@@ -1676,6 +1831,7 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
     ].filter(Boolean).join("\n\n");
 
     const contResult = await callWithTools({
+      signal: input.signal,
       provider: input.provider as ModelProvider,
       modelId: input.modelId,
       apiKey: input.apiKey,
@@ -1789,6 +1945,7 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
     ].filter(Boolean).join("\n\n");
     const continuationToolCap = Math.min(input.safety.allowFileWrites ? 8 : 6, remainingToolBudget);
     const verifyResult = await callWithTools({
+      signal: input.signal,
       provider: input.provider as ModelProvider,
       modelId: input.modelId,
       apiKey: input.apiKey,
@@ -1895,6 +2052,7 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
         "Run the smallest non-destructive verification after any fix. Do not claim success without command output proving all required probes.",
       ].filter(Boolean).join("\n\n");
       const repairResult = await callWithTools({
+        signal: input.signal,
         provider: input.provider as ModelProvider,
         modelId: input.modelId,
         apiKey: input.apiKey,
@@ -1948,6 +2106,7 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
   const lastDossierTools = dossier.items.length;
   if (!unresolvedCodeEditBeforeShaping && shouldRunDirectRepair(finalReport)) {
     try {
+      reportPhase("review", "Correcting the draft…");
       const repaired = await repairAnswer({
         message: modelMessage,
         provider: input.provider,
@@ -1967,9 +2126,18 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
     }
   }
 
-  if (!computerUseTurn && !unresolvedCodeEditBeforeShaping && shouldRunSynthesizer({ message: input.message, draft: answer, dossier, plan, critic: finalReport ?? null })) {
+  // When the tool loop skipped its own polish rewrite because this pass was expected, this pass
+  // runs, so the answer always gets exactly one final rewrite.
+  const synthesizerExpectedByLoop = finalRewriteCertain && answer.trim().length >= 80;
+  if (
+    !computerUseTurn &&
+    !unresolvedCodeEditBeforeShaping &&
+    (synthesizerExpectedByLoop || shouldRunSynthesizer({ message: input.message, draft: answer, dossier, plan, critic: finalReport ?? null }))
+  ) {
     try {
       const beforeSynthLength = answer.length;
+      reportPhase("synthesis", "Writing the final answer…");
+      let finalAnswerStreaming = false;
       const synth = await runFinalSynthesizer({
         message: modelMessage,
         provider: input.provider,
@@ -1979,7 +2147,7 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
         plan,
         draft: answer,
         dossier,
-        critic: finalReport ?? null,
+        critic: withLoopDraftIssues(finalReport ?? null, loopDraftIssues),
         safetyBoundary: input.safety.requiresConfirmationForSideEffects
           ? "proposal_only"
           : input.safety.readOnly
@@ -1988,6 +2156,16 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
         routeMetadata: { routeSource: "agentic:universal" },
         finalSynthesisContract,
         maxTokens: Math.min(SYNTHESIZER_REPAIR_BUDGET, input.maxTokens),
+        // The draft stays visible until the final text actually starts arriving.
+        onToken: input.onToken
+          ? (token) => {
+              if (!finalAnswerStreaming) {
+                finalAnswerStreaming = true;
+                input.onToken?.("stream:reset", {});
+              }
+              input.onToken?.("stream:token", { token });
+            }
+          : undefined,
       });
       if (synth.usedSynthesizer && synth.answer.length >= 80) {
         if (!answerIsTooThinForRichEvidence(synth.answer, dossier, beforeSynthLength)) {
@@ -2023,6 +2201,7 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
   }
 
   if (sourceCategoryWebResearch || researchSourceLens) {
+    answer = linkBareSourceMentions(answer, externalDossierSources(dossier));
     answer = appendSourceEvidenceAppendix(answer, dossier);
     answer = appendExactModelEvidenceCaveat(answer, input.message);
     answer = appendSourceReferenceIndex(answer, dossier);
@@ -2093,6 +2272,41 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
     }
   }
 
+  // An answer grounded in this workspace may not describe a workspace file that does not exist and
+  // that no tool read or listed this turn. Proposed new files are kept.
+  const repoGrounded = dossier.coverage.repo > 0 || dossier.sourceMap.some((source) => Boolean(source.filePath));
+  if (repoGrounded && !unresolvedCodeEditBeforeShaping) {
+    const guarded = stripUnbackedFileClaims(answer, {
+      workspaceRoot: input.workspacePath || process.cwd(),
+      evidence: evidencePaths(dossier),
+    });
+    if (guarded.removed.length > 0) {
+      answer = guarded.answer;
+      repairAttempts++;
+      recordDossierUnknown(dossier, `Removed claims about missing workspace files: ${guarded.removed.join(", ")}`);
+    }
+  }
+
+  // A blanket verdict ("neither is callable") that contradicts the answer's own status rows is
+  // rewritten line by line from those rows; the rest of the answer is left as written.
+  const capabilityContradiction = unresolvedCodeEditBeforeShaping ? null : findCapabilityVerdictContradiction(answer);
+  if (capabilityContradiction) {
+    const repaired = await repairCapabilityVerdictLines({
+      provider: input.provider,
+      modelId: input.modelId,
+      apiKey: input.apiKey,
+      baseUrl: input.baseUrl,
+      answer,
+      contradiction: capabilityContradiction,
+    });
+    if (repaired) {
+      answer = repaired;
+      repairAttempts++;
+    } else {
+      recordDossierUnknown(dossier, "A capability verdict line disagreed with the status rows and could not be repaired");
+    }
+  }
+
   answer = ensureRepoAuditFileEvidence(
     ensureProofSplitLabels(moveNoMutationDisclaimerAfterVerdict(answer, finalSynthesisContract), finalSynthesisContract),
     finalSynthesisContract,
@@ -2111,6 +2325,22 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
     answer = formatCapabilityAuditFallback({ message: input.message, dossier, toolResults });
     finalSynthesisValidation = validateFinalSynthesisShape(answer, finalSynthesisContract);
     repairAttempts++;
+  }
+  // A missing direct opening is usually a lead-in line ("Here's the plan:"). Dropping it gives the
+  // answer its real first line without a model call that has to reproduce the whole answer.
+  if (
+    !finalSynthesisValidation.ok &&
+    !unresolvedCodeEditBeforeShaping &&
+    finalSynthesisValidation.missingSignals.every((signal) => signal === "direct_answer" || signal === "direct_recommendation")
+  ) {
+    const withoutLeadIn = dropLeadInLine(answer);
+    if (withoutLeadIn) {
+      const leadInValidation = validateFinalSynthesisShape(withoutLeadIn, finalSynthesisContract);
+      if (leadInValidation.missingSignals.length < finalSynthesisValidation.missingSignals.length) {
+        answer = withoutLeadIn;
+        finalSynthesisValidation = leadInValidation;
+      }
+    }
   }
   if (!finalSynthesisValidation.ok && !unresolvedCodeEditBeforeShaping) {
     const repaired = await repairFinalSynthesisContract({
@@ -2131,7 +2361,10 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
         dossier,
       );
       const repairedValidation = validateFinalSynthesisShape(normalizedRepaired, finalSynthesisContract);
-      if (repairedValidation.missingSignals.length <= finalSynthesisValidation.missingSignals.length) {
+      if (
+        repairedValidation.missingSignals.length <= finalSynthesisValidation.missingSignals.length &&
+        repairKeepsTheAnswer(answer, normalizedRepaired)
+      ) {
         answer = normalizedRepaired;
         finalSynthesisValidation = repairedValidation;
         repairAttempts++;
@@ -2149,6 +2382,9 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
   if (answerShape.explicitFormat) {
     const { enforceExplicitFormat } = await import("@/lib/channels/universal-answer-shape");
     answer = enforceExplicitFormat(answer, answerShape.explicitFormat).answer;
+  }
+  if (answerShape.requestedSections.length > 0) {
+    answer = normalizeRequestedSectionHeadings(answer, answerShape.requestedSections).answer;
   }
   if (boundedCapabilityStatusAudit && !repoNativeCommandRequest) {
     answer = stripUnrequestedUnixVerificationSection(answer);
@@ -2200,6 +2436,7 @@ export async function runUniversalAgenticRuntime(input: UniversalAgenticRunInput
           evidenceNeeded: dimension.evidenceNeeded,
         })),
       },
+      criticSkippedForPrecisionPass,
       critic: criticReports.map((report) => ({
         decision: report.decision,
         confidence: report.confidence,

@@ -690,11 +690,24 @@ type ScoredModel = {
   costScore: number;
 };
 
+/** Upstream vendor of a namespaced catalog id ("google/gemini-3-flash" → "google"); null without one. */
+function catalogVendor(modelId: string): string | null {
+  const match = /^~?([a-z0-9][\w.-]*)\//i.exec(String(modelId || "").trim());
+  return match ? match[1].toLowerCase() : null;
+}
+
+/** True for a catalog that spans several upstream vendors, such as an aggregator's. */
+function isMultiVendorCatalog(models: Array<{ id: string }>): boolean {
+  const vendors = new Set(models.map((model) => catalogVendor(model.id)).filter(Boolean));
+  return vendors.size >= 2;
+}
+
 /**
  * Resolve the cheapest available model for LLM-based learning reviews.
  * Expands each configured provider to its full catalog so a user who only
  * added an expensive model (e.g. Claude Opus) still gets reviewed with the
- * cheapest model available under that API key (e.g. Claude Haiku).
+ * cheapest model available under that API key (e.g. Claude Haiku). On a
+ * multi-vendor catalog (an aggregator), only vendors the user configured count.
  * Scoped ONLY to this function — does not affect any other model resolution.
  */
 export function resolveLearningModel(): LearningModelConfig {
@@ -769,18 +782,33 @@ export function resolveLearningModel(): LearningModelConfig {
       continue;
     }
 
+    // The configured models are always candidates. A cheaper catalog model is allowed only from a
+    // vendor the user already uses on this provider: an aggregator catalog (OpenRouter and similar)
+    // lists many vendors, and a learning review must not send conversation text to one the user
+    // never chose.
+    const configuredRows = rows.filter((r) => r.provider === provider);
+    const multiVendor = isMultiVendorCatalog(catalogModels);
+    const allowedVendors = new Set(configuredRows.map((r) => catalogVendor(r.model_id)).filter(Boolean));
+    const seen = new Set<string>();
+    const pushCandidate = (modelId: string, priority: number) => {
+      if (seen.has(modelId)) return;
+      seen.add(modelId);
+      const pricing = getModelPricing(modelId);
+      candidates.push({
+        provider,
+        modelId,
+        apiKey: cred.apiKey,
+        baseUrl: cred.baseUrl,
+        priority,
+        costScore: pricing ? pricing.inputPerMillion + pricing.outputPerMillion : 5,
+      });
+    };
+    for (const row of configuredRows) pushCandidate(row.model_id, row.priority ?? 0);
     // Score each catalog model by actual cost — skip legacy models
     for (const catalogModel of catalogModels) {
       if (catalogModel.status === "legacy") continue;
-      const pricing = getModelPricing(catalogModel.id);
-      candidates.push({
-        provider,
-        modelId: catalogModel.id,
-        apiKey: cred.apiKey,
-        baseUrl: cred.baseUrl,
-        priority: rows.find((r) => r.provider === provider)?.priority ?? 0,
-        costScore: pricing ? pricing.inputPerMillion + pricing.outputPerMillion : 5,
-      });
+      if (multiVendor && !allowedVendors.has(catalogVendor(catalogModel.id))) continue;
+      pushCandidate(catalogModel.id, configuredRows[0]?.priority ?? 0);
     }
   }
 

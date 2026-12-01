@@ -325,6 +325,11 @@ function buildSessionContext(params: {
 export function buildWebchatSystemPromptParts(input: {
   lane: ModelLedLane;
   message: string;
+  /**
+   * The user's own request, when `message` wraps it with skill packs, format rules or repair
+   * instructions. Every request-shape classifier below reads `userMessage ?? message`.
+   */
+  userMessage?: string;
   sessionId: string;
   agentId: string;
   provider?: string | null;
@@ -338,6 +343,7 @@ export function buildWebchatSystemPromptParts(input: {
   channel?: string;
 }): WebchatPromptParts {
   const availableTools = input.availableTools ?? new Set<string>();
+  const requestText = input.userMessage ?? input.message;
   const modelFamily = filterGuidanceForAvailableTools(
     buildModelFamilyGuidance(input.provider, input.modelId, availableTools),
     availableTools,
@@ -345,7 +351,7 @@ export function buildWebchatSystemPromptParts(input: {
   const environment = buildEnvironmentHints(input.workspacePath, availableTools);
   const rendering = buildRenderingHints();
   const memoryGuidance = buildMemoryGuidance(availableTools);
-  const skillIndex = buildSkillIndex(input.lane, availableTools, input.agentId, input.sessionId, input.message);
+  const skillIndex = buildSkillIndex(input.lane, availableTools, input.agentId, input.sessionId, requestText);
   const sessionCtx = buildSessionContext({
     sessionId: input.sessionId,
     agentId: input.agentId,
@@ -357,8 +363,11 @@ export function buildWebchatSystemPromptParts(input: {
     channel: input.channel,
   });
 
-  const taskSpec = classifyResearchTaskSpec(input.message);
-  const taskSections = taskSpecToAnswerSections(taskSpec);
+  // Web-research answer sections belong to the web-research lane. A no-tool composition or direct
+  // answer is shaped by the user's own contract, not by the research template.
+  const taskSections = input.lane === "broad_research"
+    ? taskSpecToAnswerSections(classifyResearchTaskSpec(requestText))
+    : "";
 
   const stable = [
     "You are disp8ch AI, a personal AI assistant with a node-based visual workflow builder.",
@@ -377,17 +386,20 @@ export function buildWebchatSystemPromptParts(input: {
     rendering,
   ].filter(Boolean).join("\n");
 
-  const contextParts: string[] = [sessionCtx];
+  // Providers reuse a cached prompt only up to the first changed byte, so content
+  // shared between sessions comes first and per-session facts come after it.
+  const contextParts: string[] = [];
 
   if (environment.trim()) {
-    contextParts.push("", environment);
+    contextParts.push(environment, "");
   }
   if (memoryGuidance.trim() && (availableTools.has("memory_store") || availableTools.has("memory_search"))) {
-    contextParts.push("", memoryGuidance);
+    contextParts.push(memoryGuidance, "");
   }
   if (skillIndex.trim()) {
-    contextParts.push("", skillIndex);
+    contextParts.push(skillIndex, "");
   }
+  contextParts.push(sessionCtx);
   if (taskSections.trim()) {
     contextParts.push("", `Required answer sections for this prompt:\n${taskSections}`);
   }

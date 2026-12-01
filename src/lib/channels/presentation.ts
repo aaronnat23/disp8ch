@@ -11,7 +11,52 @@ export type PresentationChannel =
   | "teams";
 
 function normalizeText(text: string): string {
-  return stripMemoryContextBlocks(String(text || "").replace(/\r\n/g, "\n")).trim();
+  return repairMarkdownTableSeparators(stripMemoryContextBlocks(String(text || "").replace(/\r\n/g, "\n"))).trim();
+}
+
+function countTableCells(line: string): number {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").length;
+}
+
+const TABLE_ROW = /^\s*\|.*\|\s*$/;
+// A separator row has at least one pipe; a bare "---" is a horizontal rule, not a separator.
+const TABLE_SEPARATOR = /^(?=[^|]*\|)\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+
+/**
+ * GitHub-flavoured markdown drops a table whose separator row has a different number of cells
+ * from its header row, so the whole table renders as plain text. Models occasionally write one
+ * cell too many or too few there (`|---|---|---|---|` under a three-column header). Rebuild such a
+ * separator with the header's cell count, keeping each column's alignment colons where present.
+ * Nothing inside code fences is touched.
+ */
+export function repairMarkdownTableSeparators(text: string): string {
+  const lines = String(text || "").split("\n");
+  let inFence = false;
+  let changed = false;
+  for (let index = 0; index < lines.length - 1; index++) {
+    if (/^\s*(?:```|~~~)/.test(lines[index])) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const header = lines[index];
+    const separator = lines[index + 1];
+    // Only a table's first row is a header; a body row followed by a rule is left alone.
+    if (index > 0 && TABLE_ROW.test(lines[index - 1])) continue;
+    if (!TABLE_ROW.test(header) || !TABLE_SEPARATOR.test(separator) || TABLE_SEPARATOR.test(header)) continue;
+    const headerCells = countTableCells(header);
+    const separatorCells = separator.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
+    if (headerCells < 1 || separatorCells.length === headerCells) continue;
+    const rebuilt = Array.from({ length: headerCells }, (_, column) => {
+      const cell = separatorCells[column] ?? "";
+      const left = cell.startsWith(":") ? ":" : "";
+      const right = cell.length > 1 && cell.endsWith(":") ? ":" : "";
+      return `${left}---${right}`;
+    });
+    lines[index + 1] = `|${rebuilt.join("|")}|`;
+    changed = true;
+  }
+  return changed ? lines.join("\n") : String(text || "");
 }
 
 function replaceLinks(text: string, formatter: (label: string, url: string) => string): string {
@@ -77,9 +122,19 @@ function isStandaloneSectionHeading(text: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9 /&()'_-]{2,}$/.test(plain);
 }
 
+/** A whole line in bold, such as "**Customer Impact**" — written as a heading. */
+function isWholeLineBold(text: string): boolean {
+  return /^\*\*[^*\n]+\*\*:?$/.test(text);
+}
+
 function normalizeWorkflowNarrative(text: string): string {
   const lines = text.split("\n").map((line) => line.trimEnd());
   const normalized: string[] = [];
+  // A bold heading is promoted below only when its neighbours look like a section (a bullet, a table,
+  // a blank line). Bold headings that sit between paragraphs are remembered, so that if any bold
+  // heading was promoted they all are, and one answer never mixes "## X" with "**Y**".
+  const deferredBoldHeadings: Array<{ index: number; text: string }> = [];
+  let promotedBoldHeading = false;
 
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? "";
@@ -116,12 +171,18 @@ function normalizeWorkflowNarrative(text: string): string {
         next.startsWith("|") ||
         next.includes(":");
       if (looksLikeSection) {
+        if (isWholeLineBold(trimmed)) promotedBoldHeading = true;
         normalized.push(`## ${trimmed}`);
         continue;
       }
+      if (isWholeLineBold(trimmed)) deferredBoldHeadings.push({ index: normalized.length, text: trimmed });
     }
 
     normalized.push(line);
+  }
+
+  if (promotedBoldHeading) {
+    for (const heading of deferredBoldHeadings) normalized[heading.index] = `## ${heading.text}`;
   }
 
   return normalized.join("\n").replace(/\n{3,}/g, "\n\n").trim();

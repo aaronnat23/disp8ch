@@ -26,6 +26,30 @@ export function resetStaleProcessingTurns(sessionId?: string) {
   ).run(now, now);
 }
 
+/**
+ * The abort signals for one queued WebChat turn.
+ *
+ * Two controllers on purpose. The Stop controller is registered for the turn: the route runs
+ * the whole turn under it, so aborting it cancels the turn. The worker's own wait limit only
+ * stops waiting on the internal request. If the limit shared the Stop controller, every turn
+ * longer than the limit would be recorded as cancelled with no answer.
+ */
+export function createTurnWorkerSignals(clientTurnId: string, waitLimitMs: number) {
+  const stop = registerTurnAbort(clientTurnId, new AbortController());
+  const request = new AbortController();
+  const stopRequest = () => request.abort();
+  stop.signal.addEventListener("abort", stopRequest, { once: true });
+  const timer = setTimeout(stopRequest, waitLimitMs);
+  return {
+    stopSignal: stop.signal,
+    requestSignal: request.signal,
+    dispose() {
+      clearTimeout(timer);
+      stop.signal.removeEventListener("abort", stopRequest);
+    },
+  };
+}
+
 export function processQueuedWebChatTurn(clientTurnId: string, origin: string) {
   const db = getSqlite();
   const row = db
@@ -55,13 +79,11 @@ export function processQueuedWebChatTurn(clientTurnId: string, origin: string) {
     unregisterTurnAbort(clientTurnId);
     return;
   }
-  const controller = new AbortController();
-  registerTurnAbort(clientTurnId, controller);
-  const timeout = setTimeout(() => controller.abort(), WEBCHAT_TURN_WORKER_TIMEOUT_MS);
+  const signals = createTurnWorkerSignals(clientTurnId, WEBCHAT_TURN_WORKER_TIMEOUT_MS);
   void fetch(`${origin}/api/channels`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    signal: controller.signal,
+    signal: signals.requestSignal,
     body: JSON.stringify({ ...payload, waitForCompletion: true }),
   }).then(async (response) => {
     if (isTurnAborted(clientTurnId)) return;
@@ -93,7 +115,7 @@ export function processQueuedWebChatTurn(clientTurnId: string, origin: string) {
       // ignore
     }
   }).finally(() => {
-    clearTimeout(timeout);
+    signals.dispose();
     unregisterTurnAbort(clientTurnId);
   });
 }

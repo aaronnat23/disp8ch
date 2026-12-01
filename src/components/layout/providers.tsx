@@ -6,6 +6,12 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { useExecutionStore } from "@/stores/execution-store";
 import { useNavigationApiAbort } from "@/lib/client/use-navigation-api-abort";
 
+
+/** Pages that open the shared execution socket. Other pages stay socket-free to load fast. */
+export function pageUsesLiveExecution(pathname: string): boolean {
+  return pathname.startsWith("/workflows") || pathname.startsWith("/boards") || pathname.startsWith("/activity");
+}
+
 export function Providers({ children }: { children: React.ReactNode }) {
   const {
     setWsConnected,
@@ -89,12 +95,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
       };
     };
 
-    const needsLiveExecution =
-      pathname.startsWith("/workflows") ||
-      pathname.startsWith("/boards") ||
-      pathname.startsWith("/activity");
-
-    if (!needsLiveExecution) {
+    if (!pageUsesLiveExecution(pathname)) {
       wsRef.current?.close();
       wsRef.current = null;
       setWsConnected(false);

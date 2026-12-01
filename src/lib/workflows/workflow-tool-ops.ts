@@ -3,6 +3,7 @@ import { nanoid } from "nanoid";
 import { restartWorkflowCrons, unscheduleCronWorkflow } from "@/lib/cron/manager";
 import { getNodeContract } from "@/lib/engine/node-contracts";
 import { normalizeWorkflowDefinition } from "@/lib/engine/workflow-normalize";
+import { isSecretKey } from "@/lib/workflows/secret-redaction";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -65,7 +66,12 @@ export const SECURITY_SENSITIVE_FIELDS = new Set([
   "auth", "secret", "password", "apiKey", "api_key", "token", "credential",
 ]);
 
-const SECRET_KEY_PATTERN = /authorization|apiKey|api_key|token|secret|password|credential|key/i;
+// Shared classifier first (camelCase-aware, ignores count keys); the legacy substring pattern stays as an
+// extra so nothing this masker used to catch is let through.
+const LEGACY_SECRET_KEY_PATTERN = /authorization|apiKey|api_key|token|secret|password|credential|key/i;
+function isMaskedKey(key: string): boolean {
+  return isSecretKey(key) || LEGACY_SECRET_KEY_PATTERN.test(key);
+}
 const BEARER_PATTERN = /Bearer\s+\S+/gi;
 const SECRET_REF_PATTERN = /secret:[^\s"]+/gi;
 
@@ -94,7 +100,7 @@ export function maskSecrets(obj: unknown): unknown {
   if (typeof obj === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-      if (SECRET_KEY_PATTERN.test(k) && typeof v === "string" && v.trim().length > 0) {
+      if (isMaskedKey(k) && typeof v === "string" && v.trim().length > 0) {
         out[k] = "[MASKED]";
       } else {
         out[k] = maskSecrets(v);

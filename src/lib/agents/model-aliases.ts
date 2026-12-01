@@ -56,6 +56,7 @@ export const MODEL_ALIASES: Record<string, string> = {
   "ds":              "deepseek-v4-pro",
   "deepseek-v4":     "deepseek-v4-pro",
   "ds-v4":           "deepseek-v4-pro",
+  "ds-flash":        "deepseek-flash",
   "deepseek-r1":     "deepseek-reasoner",
 
   // Mistral

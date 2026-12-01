@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 
 export type ShellSandboxMode = "off" | "docker";
 
@@ -120,27 +120,67 @@ function buildDockerArgs(config: ShellSandboxConfig, opts: ShellRunOptions): str
   return args;
 }
 
-function runSpawn(bin: string, args: string[], opts: ShellRunOptions): Promise<ShellRunResult> {
+export type ShellInvocation = {
+  bin: string;
+  args: string[];
+  /** Spread into spawn/execFile options. Only set for cmd.exe on Windows. */
+  options: { windowsVerbatimArguments?: boolean; windowsHide?: boolean };
+};
+
+/**
+ * How to run one command line through the platform shell.
+ *
+ * On Windows Node would otherwise escape each `"` in the command as `\"`. cmd.exe
+ * does not understand that escape and hands programs the literal backslash and
+ * quote, which breaks every quoted argument. This is the form Node itself uses
+ * for `shell: true`: the whole line in one pair of quotes, passed verbatim.
+ */
+export function buildShellInvocation(command: string): ShellInvocation {
+  if (process.platform === "win32") {
+    return {
+      bin: process.env.ComSpec || "cmd.exe",
+      args: ["/d", "/s", "/c", `"${command}"`],
+      options: { windowsVerbatimArguments: true, windowsHide: true },
+    };
+  }
+  return { bin: "bash", args: ["-c", command], options: {} };
+}
+
+/**
+ * Stop a shell and whatever it started. On Windows a signal reaches only cmd.exe,
+ * so a timed-out command's real work would otherwise keep running unattended.
+ */
+function terminateProcessTree(child: ChildProcess): void {
+  if (process.platform === "win32" && child.pid) {
+    const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    killer.on("error", () => child.kill());
+    return;
+  }
+  child.kill("SIGTERM");
+}
+
+function runSpawn(bin: string, args: string[], opts: ShellRunOptions, spawnOptions: ShellInvocation["options"] = {}): Promise<ShellRunResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, {
       cwd: opts.cwd,
       env: opts.env,
       stdio: ["ignore", "pipe", "pipe"],
+      ...spawnOptions,
     });
     let stdout = "";
     let stderr = "";
     const maxBuffer = opts.maxBuffer ?? 512 * 1024;
     const timer = setTimeout(() => {
-      child.kill("SIGTERM");
+      terminateProcessTree(child);
       reject(Object.assign(new Error("Command timed out"), { code: "ETIMEDOUT", stdout, stderr }));
     }, opts.timeoutMs);
     child.stdout?.on("data", (chunk) => {
       stdout += String(chunk);
-      if (stdout.length + stderr.length > maxBuffer) child.kill("SIGTERM");
+      if (stdout.length + stderr.length > maxBuffer) terminateProcessTree(child);
     });
     child.stderr?.on("data", (chunk) => {
       stderr += String(chunk);
-      if (stdout.length + stderr.length > maxBuffer) child.kill("SIGTERM");
+      if (stdout.length + stderr.length > maxBuffer) terminateProcessTree(child);
     });
     child.on("close", (code) => {
       clearTimeout(timer);
@@ -155,9 +195,8 @@ function runSpawn(bin: string, args: string[], opts: ShellRunOptions): Promise<S
 
 export async function runShellCommand(opts: ShellRunOptions, config = getShellSandboxConfig()): Promise<ShellRunResult> {
   if (config.mode === "off" || process.platform === "win32") {
-    const bin = process.platform === "win32" ? "cmd.exe" : "bash";
-    const args = process.platform === "win32" ? ["/d", "/s", "/c", opts.command] : ["-c", opts.command];
-    return runSpawn(bin, args, opts);
+    const invocation = buildShellInvocation(opts.command);
+    return runSpawn(invocation.bin, invocation.args, opts, invocation.options);
   }
 
   const runtime = ensureContainerRuntime();

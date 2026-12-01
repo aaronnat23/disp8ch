@@ -33,6 +33,40 @@ const FILE_SCOPED_TOOLS = new Set<string>([
   "patch",
 ]);
 
+/**
+ * Side-effect-free reads that are safe to run together even when the caller's
+ * tool definition carries no metadata. Several runtimes declare their own
+ * narrowed definitions of these tools, so safety cannot depend on metadata alone.
+ */
+const PARALLEL_SAFE_READ_TOOLS = new Set<string>([
+  "read_file",
+  "list_files",
+  "find_files",
+  "grep_search",
+  "search_files",
+  "web_search",
+  "web_extract",
+  "fetch_url",
+  "tool_docs_search",
+  "memory_search",
+  "memory_get",
+  "session_recall",
+  "documents_list",
+  "documents_search",
+  "documents_semantic_search",
+  "document_get",
+  "schedules_list",
+  "webhooks_list",
+  "system_info",
+]);
+
+/**
+ * Browser and desktop tools act on one shared page or screen, so the order the
+ * model asked for is the meaning of the batch: a snapshot after a click must see
+ * the click. These stay sequential whatever their metadata says.
+ */
+const ORDER_DEPENDENT_TOOL = /^(?:browser_|computer_)/;
+
 const DESTRUCTIVE_BASH = /(?:^|\s|&&|\|\||;|`)(?:rm\s|rmdir\s|mv\s|sed\s+-i|truncate\s|dd\s|shred\s|git\s+(?:reset|clean|checkout)\s)/;
 const REDIRECT_OVERWRITE = /[^>]>[^>]|^>[^>]/;
 
@@ -86,15 +120,21 @@ export function isBatchSafeForParallel(
     }
   }
 
+  for (const call of calls) {
+    if (ORDER_DEPENDENT_TOOL.test(call.name)) {
+      return { parallel: false, reason: `${call.name} acts on shared UI state — sequential` };
+    }
+  }
+
   // Lookup tool metadata for concurrency safety.
   const defByName = new Map(toolDefs.map((def) => [def.name, def]));
   for (const call of calls) {
     const def = defByName.get(call.name);
-    // Tools with no metadata default to concurrencySafe=false.
-    if (!def?.metadata?.concurrencySafe) {
+    // Tools with no metadata default to concurrencySafe=false unless they are known reads.
+    if (!def?.metadata?.concurrencySafe && !PARALLEL_SAFE_READ_TOOLS.has(call.name)) {
       return { parallel: false, reason: `${call.name} is not marked concurrencySafe — sequential` };
     }
-    if (def.metadata?.destructive) {
+    if (def?.metadata?.destructive) {
       return { parallel: false, reason: `${call.name} is destructive — sequential` };
     }
   }
@@ -106,19 +146,35 @@ export function isBatchSafeForParallel(
     }
   }
 
-  // File-scope overlap: two read_file/write_file/edit_file/patch calls targeting
-  // the same path (or one is a prefix of the other) must be sequential.
-  const seenPaths: string[] = [];
+  // File-scope overlap: a write_file/edit_file/patch call that touches the same
+  // path as another call (or one is a prefix of the other) must be sequential.
+  // Two reads never conflict, so reading several ranges of one file stays parallel.
+  const seenPaths: Array<{ path: string; isRead: boolean }> = [];
   for (const call of calls) {
     const p = filePath(call);
     if (!p) continue;
+    const isRead = call.name === "read_file";
     for (const existing of seenPaths) {
-      if (pathsOverlap(p, existing)) {
-        return { parallel: false, reason: `path collision: ${p} overlaps with ${existing}` };
+      if ((!isRead || !existing.isRead) && pathsOverlap(p, existing.path)) {
+        return { parallel: false, reason: `path collision: ${p} overlaps with ${existing.path}` };
       }
     }
-    seenPaths.push(p);
+    seenPaths.push({ path: p, isRead });
   }
 
   return { parallel: true, reason: `${calls.length} concurrency-safe calls, no path collisions` };
+}
+
+/**
+ * Run a batch of tool tasks in the mode isBatchSafeForParallel chose.
+ *
+ * Tasks are functions rather than promises on purpose: a promise has already
+ * started by the time it exists, so awaiting promises one by one is ordered
+ * waiting, not sequential execution. A task that throws stops the tasks after it.
+ */
+export async function runToolBatch<T>(tasks: Array<() => Promise<T>>, parallel: boolean): Promise<T[]> {
+  if (parallel) return Promise.all(tasks.map((task) => task()));
+  const results: T[] = [];
+  for (const task of tasks) results.push(await task());
+  return results;
 }

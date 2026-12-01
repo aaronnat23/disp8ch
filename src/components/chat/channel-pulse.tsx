@@ -59,6 +59,11 @@ export function ChannelPulse() {
   const connectedCount = channels.filter(c => c.status === "connected").length;
   const problemCount = channels.filter(c => c.status === "error" || c.status === "disconnected").length;
 
+  // WebChat is the conversation already open. Until an external channel is enabled
+  // "0 of 8 connected" reads like a fault when nothing is wrong.
+  const anyExternalChannelInUse = channels.some((c) => c.channel !== "webchat" && c.status !== "off");
+  if (!anyExternalChannelInUse) return null;
+
   return (
     <div className="border-b px-3 py-1.5">
       <button

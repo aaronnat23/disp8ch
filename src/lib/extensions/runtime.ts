@@ -29,6 +29,8 @@ export type LoadedExtensionStatus = {
   globallyEnabled: boolean;
   hasRuntime: boolean;
   hooks: string[];
+  /** Why the runtime was not loaded because this app version cannot run it, or null. */
+  incompatibleReason: string | null;
 };
 
 export type ExtensionRuntimeModule = {
@@ -40,8 +42,9 @@ export type ExtensionRuntimeModule = {
 };
 
 type LoadedExtension = {
-  manifest: ExtensionManifest;
+  manifest: Pick<ExtensionManifest, "id" | "name" | "description">;
   runtime: ExtensionRuntimeModule | null;
+  incompatibleReason: string | null;
 };
 
 type ExtensionRuntimeState = {
@@ -178,13 +181,18 @@ async function loadRuntimeForEntry(entry: ExtensionCatalogEntry): Promise<Extens
 }
 
 async function loadCatalogEntry(entry: ExtensionCatalogEntry): Promise<LoadedExtension> {
-  const manifest: ExtensionManifest = { id: entry.id, name: entry.name, description: entry.description };
-  if (!isExtensionGloballyEnabled(entry.id)) return { manifest, runtime: null };
+  const manifest = { id: entry.id, name: entry.name, description: entry.description };
+  // An extension that asks for a different app version is not imported at all. Agents keep
+  // their selection, so it loads again once the versions match.
+  if (entry.compatibility && !entry.compatibility.ok) {
+    return { manifest, runtime: null, incompatibleReason: entry.incompatibleReason ?? entry.compatibility.reason };
+  }
+  if (!isExtensionGloballyEnabled(entry.id)) return { manifest, runtime: null, incompatibleReason: null };
   try {
-    return { manifest, runtime: await loadRuntimeForEntry(entry) };
+    return { manifest, runtime: await loadRuntimeForEntry(entry), incompatibleReason: null };
   } catch (error) {
     log.warn("Failed to load extension runtime", { extensionId: entry.id, error: String(error) });
-    return { manifest, runtime: null };
+    return { manifest, runtime: null, incompatibleReason: null };
   }
 }
 
@@ -413,6 +421,7 @@ export async function getExtensionRuntimeStatus(): Promise<{
       globallyEnabled: isExtensionGloballyEnabled(entry.manifest.id),
       hasRuntime: Boolean(entry.runtime),
       hooks,
+      incompatibleReason: entry.incompatibleReason ?? null,
       status,
     };
   }));

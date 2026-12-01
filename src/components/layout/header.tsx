@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { pageUsesLiveExecution } from "@/components/layout/providers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ThemeToggle } from "@/components/layout/theme-toggle";
@@ -23,7 +24,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useExecutionStore } from "@/stores/execution-store";
-import { useRouter } from "next/navigation";
+import { useRouter, usePathname } from "next/navigation";
 
 type User = {
   id: string;
@@ -38,6 +39,7 @@ export function Header() {
   const [user, setUser] = useState<User | null>(null);
   const [userLoaded, setUserLoaded] = useState(false);
   const router = useRouter();
+  const pathname = usePathname() ?? "/";
 
   const openPalette = () => window.dispatchEvent(new CustomEvent("disp8ch:open-palette"));
 
@@ -103,26 +105,28 @@ export function Header() {
         <AttentionBell />
         <ThemeToggle />
 
-        <Badge
-          variant="outline"
-          className={`gap-1.5 text-[10px] font-mono ${
-            visibleWsConnected
-              ? "text-foreground border-terminal-red/50"
-              : "text-muted-foreground border-border"
-          }`}
-        >
-          {visibleWsConnected ? (
-            <>
-              <span className="h-1.5 w-1.5 bg-terminal-red pulse-red" />
-              live
-            </>
-          ) : (
-            <>
-              <span className="h-1.5 w-1.5 bg-muted-foreground" />
-              offline
-            </>
-          )}
-        </Badge>
+        {pageUsesLiveExecution(pathname) ? (
+          <Badge
+            variant="outline"
+            className={`gap-1.5 text-[10px] font-mono ${
+              visibleWsConnected
+                ? "text-foreground border-terminal-red/50"
+                : "text-muted-foreground border-border"
+            }`}
+          >
+            {visibleWsConnected ? (
+              <>
+                <span className="h-1.5 w-1.5 bg-terminal-red pulse-red" />
+                live
+              </>
+            ) : (
+              <>
+                <span className="h-1.5 w-1.5 bg-muted-foreground" />
+                reconnecting
+              </>
+            )}
+          </Badge>
+        ) : null}
 
         <DropdownMenu onOpenChange={(open) => { if (open) void loadUser(); }}>
             <DropdownMenuTrigger asChild>

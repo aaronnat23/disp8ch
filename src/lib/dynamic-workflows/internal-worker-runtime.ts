@@ -178,7 +178,7 @@ export async function runInternalWorker(
   const result = parseWorkerResult(response.response);
   const inputTokens = Math.max(0, response.tokensIn || 0);
   const outputTokens = Math.max(0, response.tokensOut || 0);
-  const costUsd = estimateCost(response.modelId || context.model.modelId, inputTokens, outputTokens);
+  const costUsd = estimateCost(response.modelId || context.model.modelId, inputTokens, outputTokens, response.cachedTokens ?? 0);
   return {
     ...result,
     usage: {

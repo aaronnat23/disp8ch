@@ -37,10 +37,14 @@ export async function GET(request: NextRequest) {
     }
     if (searchParams.get("tools") === "1") {
       await syncMCPServers();
-      return NextResponse.json({ success: true, data: { statuses: getMCPServerStatuses(), tools: await getMCPTools() } });
+      // The operator's view lists every server, including ones scoped to particular agents.
+      return NextResponse.json({
+        success: true,
+        data: { statuses: getMCPServerStatuses({ operatorView: true }), tools: await getMCPTools({ operatorView: true }) },
+      });
     }
     await syncMCPServers();
-    return NextResponse.json({ success: true, data: { servers, statuses: getMCPServerStatuses(), catalog: MCP_CATALOG } });
+    return NextResponse.json({ success: true, data: { servers, statuses: getMCPServerStatuses({ operatorView: true }), catalog: MCP_CATALOG } });
   } catch (error) {
     return NextResponse.json({ success: false, error: String(error) }, { status: 500 });
   }

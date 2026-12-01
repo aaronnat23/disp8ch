@@ -40,6 +40,7 @@ type SpawnBackgroundJobParams = {
   commandPreview: string;
   spawnCommand: string;
   spawnArgs: string[];
+  spawnOptions?: { windowsVerbatimArguments?: boolean; windowsHide?: boolean };
   cwd?: string | null;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number | null;
@@ -532,6 +533,7 @@ export function spawnBackgroundJob(params: SpawnBackgroundJobParams): Background
       }
     : params.metadata;
   const child = spawn(params.spawnCommand, params.spawnArgs, {
+    ...(params.spawnOptions ?? {}),
     cwd: params.cwd ?? undefined,
     env: params.env,
     stdio: ["ignore", "pipe", "pipe"],

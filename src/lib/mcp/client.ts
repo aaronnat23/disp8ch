@@ -4,7 +4,7 @@
  */
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { logger } from "@/lib/utils/logger";
@@ -29,6 +29,16 @@ export interface MCPToolControlsConfig {
   policies?: Record<string, MCPToolPolicyConfig>;
 }
 
+/** Set on servers an extension declares. Those records are written only by the extension bridge. */
+export interface MCPServerSource {
+  type: "extension";
+  extensionId: string;
+  /** The server's name inside the extension's manifest. */
+  server: string;
+  /** Environment variable names the manifest says it needs. The operator supplies the values. */
+  envKeys?: string[];
+}
+
 export interface MCPServerConfig {
   name: string;
   transport: MCPTransportType;
@@ -44,6 +54,12 @@ export interface MCPServerConfig {
   defaultApprovalMode?: MCPApprovalMode;
   allowedAgents?: string[];
   tools?: MCPToolControlsConfig;
+  source?: MCPServerSource;
+}
+
+/** True for a server record owned by an installed extension. */
+export function isExtensionManagedServer(config: Pick<MCPServerConfig, "source"> | null | undefined): boolean {
+  return config?.source?.type === "extension";
 }
 
 export class MCPServerConnection {
@@ -74,7 +90,11 @@ export class MCPServerConnection {
           this.transport = new StdioClientTransport({
             command: this.config.command,
             args: this.config.args || [],
-            env: sanitizeEnv({ ...process.env, ...(this.config.env || {}) }),
+            // A server an extension ships is third-party code: it gets the MCP SDK's minimal
+            // default environment plus the values the operator set, not the app's secrets.
+            env: isExtensionManagedServer(this.config)
+              ? sanitizeEnv({ ...getDefaultEnvironment(), ...(this.config.env || {}) } as NodeJS.ProcessEnv)
+              : sanitizeEnv({ ...process.env, ...(this.config.env || {}) }),
           });
 
         } else if (this.config.transport === "http") {
@@ -336,6 +356,17 @@ export function normalizeMCPServerConfig(raw: unknown): MCPServerConfig | null {
 
   const allowedAgents = normalizeStringArray(record.allowedAgents);
   if (allowedAgents) config.allowedAgents = allowedAgents;
+
+  const sourceRecord =
+    record.source && typeof record.source === "object" && !Array.isArray(record.source)
+      ? (record.source as Record<string, unknown>)
+      : null;
+  if (sourceRecord?.type === "extension") {
+    const extensionId = String(sourceRecord.extensionId || "").trim();
+    const server = String(sourceRecord.server || "").trim();
+    const envKeys = normalizeStringArray(sourceRecord.envKeys);
+    if (extensionId && server) config.source = { type: "extension", extensionId, server, ...(envKeys ? { envKeys } : {}) };
+  }
 
   if (toolsRecord) {
     const tools: MCPToolControlsConfig = {};

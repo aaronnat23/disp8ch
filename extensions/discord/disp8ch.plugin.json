@@ -2,6 +2,7 @@
   "id": "discord",
   "name": "Discord",
   "description": "Discord delivery guidance and runtime status for channel-first workflows.",
+  "keywords": ["discord"],
   "skills": ["./skills"],
   "configSchema": {
     "type": "object",

@@ -93,7 +93,7 @@ const navGroups = [
       { href: "/usage", label: "Workflow Runs", icon: Sparkles },
       { href: "/approvals", label: "Approvals", icon: ShieldCheck },
       { href: "/files", label: "Files", icon: FolderOpen },
-      { href: "/extensions", label: "Extension Sources", icon: Wrench },
+      { href: "/extensions", label: "Extensions", icon: Wrench },
       { href: "/tags", label: "Tags", icon: Tag },
       { href: "/logs", label: "Logs", icon: ScrollText },
       { href: "/debug", label: "Debug", icon: Bug },

@@ -62,8 +62,9 @@ const CONTEXT_WINDOWS: Record<string, number> = {
   "llama-3.1-8b-instant":    131_072,
   "mixtral-8x7b-32768":       32_768,
   // DeepSeek
-  "deepseek-v4-pro":       1_000_000,
-  "deepseek-v4-flash":     1_000_000,
+  "deepseek-flash":        1_048_576,
+  "deepseek-v4-pro":       1_048_576,
+  "deepseek-v4-flash":     1_048_576,
   "deepseek-chat":          64_000,
   "deepseek-reasoner":      64_000,
   // Mistral

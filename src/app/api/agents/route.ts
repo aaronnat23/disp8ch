@@ -168,6 +168,9 @@ export async function DELETE(request: NextRequest) {
     }
     deleteAgent(id);
     logActivity({ actorType: "user", action: "agent.deleted", entityType: "agent", entityId: id });
+    // A deleted agent must drop out of every extension MCP server's allowed agents.
+    const { applyExtensionServerChanges } = await import("@/lib/extensions/lifecycle");
+    await applyExtensionServerChanges();
     return NextResponse.json({ success: true });
   } catch (error) {
     return NextResponse.json({ success: false, error: String(error) }, { status: mapErrorStatus(error) });

@@ -2,6 +2,7 @@
   "id": "googlechat",
   "name": "Google Chat",
   "description": "Google Chat delivery guidance and room-oriented coordination prompts.",
+  "keywords": ["google chat"],
   "skills": ["./skills"],
   "configSchema": {
     "type": "object",

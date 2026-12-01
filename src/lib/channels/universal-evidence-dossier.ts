@@ -34,6 +34,12 @@ export type EvidenceItem = {
   claims: string[];
   limitations: string[];
   rawPreview: string;
+  /**
+   * Line-preserving excerpt of file content returned by a file-content tool (`read_file`). Unlike
+   * `rawPreview` (whitespace-collapsed, 1.2k chars) it keeps line breaks and numbering so the final
+   * synthesizer can cite and count from the real lines. Clipped on a line boundary with a marker.
+   */
+  contentExcerpt?: string;
   recoveredFromFailure?: boolean;
 };
 
@@ -66,7 +72,8 @@ const SECRET_PATTERNS = [
   /\bsk-[A-Za-z0-9_-]{12,}\b/g,
   /\bAIza[0-9A-Za-z_-]{12,}\b/g,
   /\bghp_[A-Za-z0-9]{16,}\b/g,
-  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+  /\bxox[baprse]-[A-Za-z0-9-]{10,}\b/g,
+  /\bxapp-[A-Za-z0-9-]{10,}\b/g,
   /\bBearer\s+[A-Za-z0-9._-]{16,}\b/gi,
   /\bDEEPSEEK_API_KEY\s*=\s*[^\s]+/gi,
 ];
@@ -152,6 +159,29 @@ const EXECUTION_TOOLS = new Set([
   "write_file",
 ]);
 
+/** Tools whose output is file content, kept as a line-preserving excerpt for synthesis. */
+const FILE_CONTENT_TOOLS = new Set(["read_file"]);
+
+const DEFAULT_EXCERPT_ITEM_CHARS = 16_000;
+const DEFAULT_EXCERPT_TOTAL_CHARS = 60_000;
+/** Below this much remaining budget an extra excerpt would be noise rather than evidence. */
+const MIN_USEFUL_EXCERPT_CHARS = 1_500;
+
+function readPositiveIntEnv(name: string, fallback: number): number {
+  const parsed = Number(process.env[name]);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
+}
+
+/** Per-item cap for a file-content excerpt. Override with DOSSIER_EXCERPT_ITEM_CHARS. */
+export function excerptItemCharLimit(): number {
+  return readPositiveIntEnv("DOSSIER_EXCERPT_ITEM_CHARS", DEFAULT_EXCERPT_ITEM_CHARS);
+}
+
+/** Per-dossier budget across all file excerpts sent to synthesis. Override with DOSSIER_EXCERPT_TOTAL_CHARS. */
+export function excerptTotalCharLimit(): number {
+  return readPositiveIntEnv("DOSSIER_EXCERPT_TOTAL_CHARS", DEFAULT_EXCERPT_TOTAL_CHARS);
+}
+
 export function classifyEvidenceKind(toolName: string): EvidenceKind {
   const name = String(toolName || "").trim().toLowerCase();
   if (REPO_TOOLS.has(name)) return "repo";
@@ -205,6 +235,33 @@ function sanitize(text: string): string {
 
 function previewOf(text: string, max = 1400): string {
   return sanitize(String(text || "").replace(/\s+/g, " ").trim().slice(0, max));
+}
+
+/**
+ * Clip text to at most `maxChars` on a line boundary and say how many lines were left out. A final
+ * bracketed tool footer (for example `[read_file: path lines 1-98 of 98 ...]`) always survives: it
+ * carries the total line count that a count or citation depends on.
+ */
+export function clipExcerptOnLineBoundary(text: string, maxChars: number): { text: string; omittedLines: number } {
+  const value = String(text || "").replace(/\r\n/g, "\n").replace(/\s+$/, "");
+  if (value.length <= maxChars) return { text: value, omittedLines: 0 };
+  const lines = value.split("\n");
+  const lastLine = lines[lines.length - 1] ?? "";
+  const footer = /^\[[^\]\n]+\]\s*$/.test(lastLine) ? lastLine : "";
+  const body = footer ? lines.slice(0, -1) : lines;
+  // Reserve room for the marker and footer, then keep whole lines.
+  const reserve = footer.length + 64;
+  const budget = Math.max(MIN_USEFUL_EXCERPT_CHARS / 2, maxChars - reserve);
+  const kept: string[] = [];
+  let used = 0;
+  for (const line of body) {
+    if (kept.length > 0 && used + line.length + 1 > budget) break;
+    kept.push(line);
+    used += line.length + 1;
+  }
+  const omittedLines = Math.max(0, body.length - kept.length);
+  const marker = `[... ${omittedLines} more line${omittedLines === 1 ? "" : "s"} not shown]`;
+  return { text: [...kept, ...(omittedLines > 0 ? [marker] : []), ...(footer ? [footer] : [])].join("\n"), omittedLines };
 }
 
 function claimLines(text: string, max = 6): string[] {
@@ -264,7 +321,14 @@ export function appendToolResultToDossier(input: {
   const claims = claimLines(rawOutput, 6).map(sanitize);
   const limitations: string[] = [];
   if (!input.ok) limitations.push("tool reported failure");
-  if (rawOutput.length > 1200) limitations.push("output truncated for dossier");
+  // File content keeps a line-preserving excerpt, so only the excerpt being clipped is a limitation.
+  const keepsExcerpt = input.ok && FILE_CONTENT_TOOLS.has(toolName.toLowerCase()) && rawOutput.trim().length > 0;
+  const excerpt = keepsExcerpt ? clipExcerptOnLineBoundary(sanitize(rawOutput), excerptItemCharLimit()) : null;
+  if (excerpt && excerpt.omittedLines > 0) {
+    limitations.push(`file excerpt clipped: ${excerpt.omittedLines} more lines not shown`);
+  } else if (!excerpt && rawOutput.length > 1200) {
+    limitations.push("output truncated for dossier");
+  }
 
   const item: EvidenceItem = {
     id: nextDossierId(),
@@ -280,6 +344,7 @@ export function appendToolResultToDossier(input: {
     claims,
     limitations,
     rawPreview: preview,
+    ...(excerpt ? { contentExcerpt: excerpt.text } : {}),
   };
   input.dossier.items.push(item);
   if (input.dossier.items.length > 80) {
@@ -401,6 +466,49 @@ export function summarizeDossierForFinalAnswer(
     maxItems: options.maxItems ?? 16,
     maxChars: options.maxChars ?? 3200,
   });
+}
+
+export type FileEvidenceOptions = {
+  /** Cap for one excerpt. Defaults to excerptItemCharLimit(). */
+  maxItemChars?: number;
+  /** Budget across all excerpts. Defaults to excerptTotalCharLimit(). */
+  maxTotalChars?: number;
+};
+
+/**
+ * File content the investigation actually read, ready for the final synthesizer: real line
+ * numbers, line breaks intact, the file path on every block, and an explicit marker where a read was
+ * clipped. The most recent reads are kept first when the budget runs out, and the blocks come back
+ * in the order they were read. An empty string means no file content was read.
+ */
+export function formatFileEvidenceForSynthesis(
+  dossier: UniversalEvidenceDossier,
+  options: FileEvidenceOptions = {},
+): string {
+  const itemCap = options.maxItemChars ?? excerptItemCharLimit();
+  let remaining = options.maxTotalChars ?? excerptTotalCharLimit();
+  const seen = new Set<string>();
+  const picked: Array<{ index: number; block: string }> = [];
+
+  for (let index = dossier.items.length - 1; index >= 0; index -= 1) {
+    const item = dossier.items[index];
+    if (!item?.ok || !item.contentExcerpt) continue;
+    const identity = `${item.toolName}:${item.queryOrArgsSummary}`;
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    if (remaining < MIN_USEFUL_EXCERPT_CHARS) break;
+    const header = `### ${item.toolName} ${item.filePath ? `path=${item.filePath} ` : ""}${item.queryOrArgsSummary}`.trim();
+    const room = Math.min(itemCap, remaining - header.length - 2);
+    if (room < MIN_USEFUL_EXCERPT_CHARS) break;
+    const clipped = item.contentExcerpt.length > room
+      ? clipExcerptOnLineBoundary(item.contentExcerpt, room).text
+      : item.contentExcerpt;
+    const block = `${header}\n${clipped}`;
+    remaining -= block.length + 2;
+    picked.push({ index, block });
+  }
+
+  return picked.sort((a, b) => a.index - b.index).map((entry) => entry.block).join("\n\n");
 }
 
 export function dossierHasCoverage(

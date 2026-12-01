@@ -447,7 +447,7 @@ const CONFIG_FIELDS: ConfigField[] = [
   {
     key: "tool_output_limit",
     label: "Tool Output Limit",
-    description: "Maximum characters returned from tool execution output.",
+    description: "Maximum characters returned from tool execution output. While it stays at 8000, models with a very large context window automatically get a larger limit; any other value applies to every model.",
     type: "number",
     category: "tools",
     defaultValue: 8000,

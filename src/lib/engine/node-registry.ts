@@ -1,3 +1,4 @@
+import { buildShellInvocation } from "@/lib/security/shell-sandbox";
 import type { ApprovalPolicy, NodeInput, NodeOutput, ExecutionContext } from "@/types/execution";
 import { registerNodeEffect, type EffectDescriptor, type EffectResolver } from "./effects";
 import { resolveTemplate, evaluateCondition, evaluateExpressionValue } from "./expressions";
@@ -693,6 +694,7 @@ async function runConfiguredAgent(params: {
     let tokensUsed: number;
     let tokensIn = 0;
     let tokensOut = 0;
+    let cachedTokens = 0;
     let yielded = false;
     let usedProvider: string = model.provider;
     let usedModelId = model.modelId;
@@ -791,6 +793,7 @@ async function runConfiguredAgent(params: {
       tokensUsed = result.tokensUsed;
       tokensIn = result.tokensIn;
       tokensOut = result.tokensOut;
+      cachedTokens = result.cachedTokens ?? 0;
       yielded = result.yielded === true;
       usedProvider = result.provider ?? usedProvider;
       usedModelId = result.modelId ?? usedModelId;
@@ -819,13 +822,14 @@ async function runConfiguredAgent(params: {
       tokensUsed = result.tokensUsed;
       tokensIn = result.tokensIn;
       tokensOut = result.tokensOut;
+      cachedTokens = result.cachedTokens ?? 0;
       usedProvider = result.provider ?? usedProvider;
       usedModelId = result.modelId ?? usedModelId;
       routeLabel = result.routeLabel ?? routeLabel;
     }
 
     const response = responseText.replace(/<internal>[\s\S]*?<\/internal>/gi, "").trim();
-    const costUsd = estimateCost(usedModelId, tokensIn, tokensOut);
+    const costUsd = estimateCost(usedModelId, tokensIn, tokensOut, cachedTokens);
     // Resolve goal_id from workflow record for cost attribution
     let workflowGoalId: string | null = null;
     try {
@@ -1677,11 +1681,10 @@ const systemCommandHandler: NodeHandler = {
       try {
         const result =
           process.platform === "win32"
-            ? await execFileAsync(
-                process.env.ComSpec || "cmd.exe",
-                ["/d", "/s", "/c", command],
-                { timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024 },
-              )
+            ? await (() => {
+                const shell = buildShellInvocation(command);
+                return execFileAsync(shell.bin, shell.args, { timeout: timeoutMs, maxBuffer: 1024 * 1024, ...shell.options });
+              })()
             : await execFileAsync(
                 "sh",
                 ["-lc", command],

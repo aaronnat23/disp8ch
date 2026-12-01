@@ -149,7 +149,6 @@ import {
   deleteAgent,
   getDefaultAgent,
   listAgents,
-  pruneExtensionReferences,
   pruneSkillPackReferences,
   updateAgent,
 } from "../src/lib/agents/registry";
@@ -188,16 +187,11 @@ import { exportCompanyPackage, importCompanyPackage, importExternalCompanyTempla
 import { getExtensionRuntimeStatus, listRuntimeBackedExtensionIds, loadExtensionRuntimeRegistry } from "../src/lib/extensions/runtime";
 import {
   buildGlobalExtensionEntries,
-  clearGlobalExtensionState,
   getExtensionGlobalConfig,
   setGlobalExtensionConfig,
   setGlobalExtensionEnabled,
 } from "../src/lib/extensions/state";
-import {
-  installExternalExtension,
-  uninstallExternalExtension,
-  updateExternalExtension,
-} from "../src/lib/extensions/installer";
+import { installExtension, uninstallExtension, updateExtension } from "../src/lib/extensions/lifecycle";
 import { listInstalledSkillCatalog, listInstalledSkillInventory } from "../src/lib/extensions/registry";
 import {
   installExternalSkillPack,
@@ -3667,14 +3661,9 @@ async function extensionsInstallCmd(source?: string, ref?: string) {
     console.error("Usage: dpc extensions install <source> [ref]");
     process.exit(1);
   }
-  const existingIds = new Set(buildGlobalExtensionEntries().map((entry) => entry.id));
-  const installed = installExternalExtension({
-    source,
-    ref: ref ?? null,
-  });
-  if (!existingIds.has(installed.id)) {
-    setGlobalExtensionEnabled(installed.id, false);
-  }
+  // The CLI is not the server process: it updates the stored MCP records, which the server
+  // applies at its next sync, and does not start any server itself.
+  const installed = await installExtension({ source, ref: ref ?? null }, { connectServers: false });
   await loadExtensionRuntimeRegistry();
   console.log(`Installed external extension: ${installed.id}`);
   console.log(`  source: ${installed.installSource}`);
@@ -3690,7 +3679,7 @@ async function extensionsUpdateCmd(extensionId?: string) {
     console.error("Usage: dpc extensions update <id>");
     process.exit(1);
   }
-  const installed = updateExternalExtension(extensionId);
+  const installed = await updateExtension(extensionId, undefined, { connectServers: false });
   await loadExtensionRuntimeRegistry();
   console.log(`Updated external extension: ${installed.id}`);
   console.log(`  source: ${installed.installSource}`);
@@ -3705,13 +3694,11 @@ async function extensionsUninstallCmd(extensionId?: string) {
     console.error("Usage: dpc extensions uninstall <id>");
     process.exit(1);
   }
-  const removed = uninstallExternalExtension(extensionId);
+  const removed = await uninstallExtension(extensionId, { connectServers: false });
   if (!removed) {
     console.error(`External extension not found: ${extensionId}`);
     process.exit(1);
   }
-  clearGlobalExtensionState(extensionId);
-  pruneExtensionReferences(extensionId);
   await loadExtensionRuntimeRegistry();
   console.log(`Removed external extension: ${extensionId}`);
 }

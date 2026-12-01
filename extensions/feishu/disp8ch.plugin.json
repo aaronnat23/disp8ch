@@ -2,6 +2,7 @@
   "id": "feishu",
   "name": "Feishu (Lark)",
   "description": "Feishu/Lark enterprise collaboration suite — document management, wiki, drive, and permission operations for Chinese enterprise environments.",
+  "keywords": ["feishu", "lark"],
   "skills": ["./skills"],
   "configSchema": {
     "type": "object",

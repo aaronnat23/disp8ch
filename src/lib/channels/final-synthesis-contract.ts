@@ -1,7 +1,10 @@
 import type { UniversalInvestigationPlan } from "@/lib/channels/universal-agentic-planner";
+import { isResponseOnlyPlan } from "@/lib/channels/response-only-plan";
+import { isRepoFactLookupRequest } from "@/lib/channels/repo-lookup-intent";
 
 export type FinalSynthesisContractType =
   | "repo_audit"
+  | "repo_lookup"
   | "web_research"
   | "capability_audit"
   | "workflow_review"
@@ -19,18 +22,71 @@ export type FinalSynthesisValidation = {
   missingSignals: string[];
 };
 
+/** Internal markers a planner or route may attach. Only these tokens are read from task hints. */
+const EXPLICIT_CONTRACT_MARKERS = [
+  "capability_state_matrix",
+  "repo_direct_evidence",
+  "criterion_evidence_matrix",
+  "workflow_inventory_review",
+  "current_source_evidence",
+  "source_category_coverage",
+] as const;
+
+/**
+ * The markers present in the task hints, as plain tokens. Hint field names and values such as
+ * `selectedToolMode` or `mutation_allowed` are internal vocabulary and must never be matched as
+ * if the user had written them.
+ */
+function explicitMarkersFromHints(taskHints?: Record<string, unknown>): string {
+  let serialized = "";
+  try {
+    serialized = JSON.stringify(taskHints ?? {}).toLowerCase();
+  } catch {
+    serialized = "";
+  }
+  return EXPLICIT_CONTRACT_MARKERS.filter((marker) => serialized.includes(marker)).join(" ");
+}
+
 function textFrom(input: {
   message: string;
   taskHints?: Record<string, unknown>;
   plan?: UniversalInvestigationPlan | null;
 }): string {
+  // A response-only plan carries boundary wording ("do not claim repository evidence"), not the
+  // user's subject, so only the user's request decides the contract then.
+  if (isResponseOnlyPlan(input.plan)) {
+    return [input.message, explicitMarkersFromHints(input.taskHints)].join("\n");
+  }
   return [
     input.message,
     input.plan?.taskSummary ?? "",
     input.plan?.finalAnswerCriteria.join(" ") ?? "",
     input.plan?.dimensions.map((dimension) => `${dimension.id} ${dimension.doneCriteria}`).join(" ") ?? "",
-    JSON.stringify(input.taskHints ?? {}),
+    explicitMarkersFromHints(input.taskHints),
   ].join("\n");
+}
+
+const CAPABILITY_STATE_WORDS = /\b(?:implemented|configured|callable|available\s+(?:now|currently)|planned|missing)\b/i;
+const CAPABILITY_NOUNS = /\b(?:capabilit|feature|tool|provider|runtime|image|video|mcp|parallel|voice|workflow)\b/i;
+
+// The subject of a capability question must be this app (or the person's own setup), otherwise it is
+// research about something else and belongs to the web-research contract.
+const SELF_SUBJECT =
+  /\b(?:this\s+(?:app|application|system|assistant|workspace|setup|instance|install(?:ation)?)|disp8ch|my\s+(?:setup|app|instance|install(?:ation)?|environment)|can\s+(?:you|it)\b|are\s+you\s+(?:able|capable)|do\s+you\s+(?:support|have)|you\s+(?:currently\s+)?(?:support|have)\b|(?:configured|callable|available|enabled)\s+(?:here|now|right\s+now)|callable\s+now)/i;
+
+// Wording of a request to research or compare things outside this app.
+const EXTERNAL_RESEARCH_CUE =
+  /\b(?:compare|comparison|versus|vs|alternatives?|official\s+(?:docs?|documentation|sources?)|recommend\s+one|which\s+(?:one\s+)?is\s+(?:better|best)|pros\s+and\s+cons|(?:link|cite)\s+(?:the\s+|your\s+)?(?:sources?|docs?)|release\s+notes|changelog)\b/i;
+
+const REPO_OR_SELF_SCOPE =
+  /\b(?:repo|repository|codebase|workspace|src\/|scripts\/|server\/|this\s+(?:app|project|code|system)|disp8ch|my\s+(?:setup|app|files?))\b/i;
+
+/** True when the user's own words ask about this app's capability state. User message only. */
+function asksAboutOwnCapabilityState(message: string): boolean {
+  if (!CAPABILITY_STATE_WORDS.test(message) || !CAPABILITY_NOUNS.test(message)) return false;
+  if (SELF_SUBJECT.test(message)) return true;
+  // "is X configured and callable?" is about local setup unless it is clearly a comparison of others.
+  return /\b(?:configured|callable)\b/i.test(message) && !EXTERNAL_RESEARCH_CUE.test(message);
 }
 
 export function detectSynthesisContract(input: {
@@ -45,10 +101,11 @@ export function detectSynthesisContract(input: {
     (/\b(?:review|audit|inspect|consolidat|cleanup|clean\s+up)\b/i.test(text) &&
       /\bworkflows?\b/i.test(text) &&
       /\b(?:do\s+not|without|don't|dont|read[-\s]?only|no\s+changes?)\b/i.test(text));
+  // Capability audit comes from the user's own request about this app, or an explicit plan marker.
+  // Plan wording and hint values ("missing", "available", "selectedToolMode") never decide it.
   const hasCapabilityAudit =
     /\bcapability_state_matrix\b/.test(lower) ||
-    (/\b(?:implemented|configured|callable|available\s+(?:now|currently)|planned|missing)\b/i.test(text) &&
-      /\b(?:capabilit|feature|tool|provider|runtime|image|video|mcp|parallel|voice|workflow)\b/i.test(text));
+    asksAboutOwnCapabilityState(input.message);
   const planNeedsRepo = Boolean(input.plan?.dimensions.some((dimension) =>
     dimension.evidenceNeeded.includes("repo") || dimension.evidenceNeeded.includes("files"),
   ));
@@ -59,11 +116,18 @@ export function detectSynthesisContract(input: {
     /\b(?:repo_direct_evidence|criterion_evidence_matrix|repository|codebase|workspace|src\/|scripts\/|file-level|release-ready|readiness)\b/i.test(text) ||
     /\b(?:inspect|audit|verify|review)\b[\s\S]{0,120}\b(?:current|existing|this|that)?\s*(?:implementation|tests?)\b/i.test(text) ||
     /\b(?:inspect|audit|verify|review)\b[\s\S]{0,120}\b(?:repo|repository|codebase|implementation|tests?)\b/i.test(text);
+  // "Third-party" alone is often part of the subject ("third-party requests began returning 429");
+  // only third-party sources, reports or reviews ask for research.
   const hasWebResearch =
-    /\b(?:current_source_evidence|source_category_coverage|official\s+(?:docs?|sources?)|community|third[- ]party|latest|current|web|online|source\s+links?|citations?)\b/i.test(text);
-  const explicitlyRequestsCapabilityState =
-    /\b(?:implemented|configured|callable|available\s+(?:now|currently)|planned|missing)\b/i.test(input.message) &&
-    /\b(?:capabilit|feature|tool|provider|runtime|image|video|mcp|parallel|voice|workflow)\b/i.test(input.message);
+    /\b(?:current_source_evidence|source_category_coverage|official\s+(?:docs?|documentation|sources?)|community|third[- ]party\s+(?:sources?|reports?|reviews?|benchmarks?|articles?|comparisons?|evidence|docs?)|latest|current|web|online|source\s+links?|citations?)\b/i.test(text);
+  const explicitlyRequestsCapabilityState = asksAboutOwnCapabilityState(input.message);
+  // Comparing or researching things outside this app is web research, whatever the plan says.
+  const isExternalResearch =
+    EXTERNAL_RESEARCH_CUE.test(input.message) &&
+    !REPO_OR_SELF_SCOPE.test(input.message) &&
+    !SELF_SUBJECT.test(input.message) &&
+    !hintedRepo &&
+    !planNeedsRepo;
   const isComputerObservation =
     input.taskHints?.originalMode === "computer_use" ||
     (Array.isArray(input.taskHints?.requestedSurfaces) && input.taskHints.requestedSurfaces.includes("computer_use"));
@@ -73,6 +137,14 @@ export function detectSynthesisContract(input: {
       type: "computer_observation",
       requiredSignals: ["direct_answer", "tool_evidence", "verification_state"],
       instructions: buildFinalSynthesisInstructions({ type: "computer_observation" }),
+    };
+  }
+
+  if (isExternalResearch && !/\bcapability_state_matrix\b/.test(lower)) {
+    return {
+      type: "web_research",
+      requiredSignals: ["direct_answer", "source_categories", "links_or_missing_sources", "unknowns"],
+      instructions: buildFinalSynthesisInstructions({ type: "web_research" }),
     };
   }
 
@@ -88,6 +160,20 @@ export function detectSynthesisContract(input: {
       type: "capability_audit",
       requiredSignals: ["implemented", "configured_or_callable", "planned_or_missing", "evidence"],
       instructions: buildFinalSynthesisInstructions({ type: "capability_audit" }),
+    };
+  }
+  // A direct factual question about the repo gets a lookup answer, not the audit template. It must
+  // not need the public web or a code edit, and it must not ask for analysis, planning or comparison.
+  if (
+    hasRepoAudit &&
+    input.taskHints?.likelyNeedsCodeEdit !== true &&
+    input.taskHints?.likelyNeedsWeb !== true &&
+    isRepoFactLookupRequest(input.message)
+  ) {
+    return {
+      type: "repo_lookup",
+      requiredSignals: ["direct_answer", "file_or_no_file_evidence"],
+      instructions: buildFinalSynthesisInstructions({ type: "repo_lookup" }),
     };
   }
   if (hasRepoAudit) {
@@ -136,13 +222,23 @@ export function buildFinalSynthesisInstructions(input: { type: FinalSynthesisCon
         "List the top residual risks and exact repo-native verification commands/tests.",
         "Prefer a compact evidence table over long prose.",
       ].join("\n");
+    case "repo_lookup":
+      return [
+        "Final synthesis contract: repo lookup.",
+        "This is a direct factual question about the repository, not an audit.",
+        "The first non-empty line must be the direct answer itself, with the file path and line number(s) that prove it (for example `path/to/file.ts:12-80`). Do not open with a title, a table, or a verdict prefix such as 'Recommendation:'.",
+        "Then give a short supporting evidence list: a few bullets of file:line and what each line shows.",
+        "Take counts, names, and values exactly from the numbered lines in the read evidence. Count entries from those lines; do not estimate, and do not call a read truncated unless the evidence says lines were not shown.",
+        "Write 'Unknown:' only for something the evidence does not contain, and name what is missing.",
+        "Do not add risk sections, residual risks, verification commands, or Proven/Inferred headings unless the user asked for them.",
+      ].join("\n");
     case "web_research":
       return [
         "Final synthesis contract: web research.",
         "The first non-empty line must be the direct practical answer or recommendation, not a title or table. Start with 'Use:', 'Recommendation:', 'Yes:', or 'No:'.",
-        "Label source quality: official/source-of-truth, product/runtime docs, community/third-party, and weak or missing evidence.",
+        "Label the kind of each source you cite (official/source-of-truth, product/runtime docs, community/third-party) and say where evidence is weak or missing. Do not add a source kind the user excluded, such as third-party posts when they asked for official documentation.",
         "Include visible source URLs when web evidence exists; if an expected source category is missing, say so.",
-        "Separate evidence under explicit labels: Proven, Inferred, and Unknown.",
+        "Keep documented facts, your inference or recommendation, and unknowns visibly separate. Use the user's own labels when they name them (for example 'documented facts' and 'recommendation'); otherwise use Proven, Inferred, and Unknown.",
       ].join("\n");
     case "capability_audit":
       return [
@@ -177,6 +273,25 @@ export function buildFinalSynthesisInstructions(input: { type: FinalSynthesisCon
   }
 }
 
+/**
+ * Whether an answer (research or repository audit) keeps documented facts, its own inference or
+ * recommendation, and the unknowns visibly apart, in any wording: "Proven / Inferred / Unknown", "Documented facts /
+ * Recommendation / Risks and unknowns", "Confirmed / Likely / Open questions". Each part must be a
+ * heading or a labelled line, not a passing word.
+ */
+export function hasFactInferenceUnknownSeparation(text: string): boolean {
+  // A heading, a bold label, or a short "Label:" at the start of a line.
+  const label = (words: string) =>
+    new RegExp(
+      `^\\s*(?:#{1,6}\\s+[^\\n]{0,60}\\b(?:${words})\\b[^\\n]{0,60}$|(?:[-*]\\s+)?\\*\\*[^*\\n]{0,40}\\b(?:${words})\\b[^*\\n]{0,40}\\*\\*|(?:[-*]\\s+)?(?:\\*\\*)?(?:[A-Za-z][A-Za-z /&-]{0,40}\\s)?(?:${words})\\b[A-Za-z /&-]{0,20}:)`,
+      "im",
+    );
+  const facts = label("proven|documented(?:\\s+facts)?|confirmed(?:\\s+facts)?|verified|facts|findings|official\\s+documentation");
+  const inference = label("inferred|inference|recommendation|recommended|assessment|verdict|likely");
+  const unknowns = label("unknowns?|open\\s+questions|gaps|not\\s+covered|unverified|not\\s+proven|missing\\s+evidence|risks\\s+and\\s+unknowns");
+  return facts.test(text) && inference.test(text) && unknowns.test(text);
+}
+
 export function validateFinalSynthesisShape(answer: string, contract: FinalSynthesisContract): FinalSynthesisValidation {
   const missingSignals: string[] = [];
   const text = answer || "";
@@ -191,8 +306,12 @@ export function validateFinalSynthesisShape(answer: string, contract: FinalSynth
   const hasWorkflowNoMutationOpening = firstLine.length > 0 &&
     !/^(?:sure|here(?:'s| is)|i can|#{1,6}\s|\|)/i.test(firstLine) &&
     /\b(?:not\s+(?:created|edited|changed|run|scheduled|deleted|saved)|no\s+workflows?)\b/i.test(firstLine);
-  const hasDirectOpening = contract.type === "computer_observation"
+  const hasDirectOpening = contract.type === "computer_observation" || contract.type === "repo_lookup"
     ? firstLine.length > 0 && !/^(?:sure|here(?:'s| is)|i can|#{1,6}\s|\|)/i.test(firstLine)
+    : contract.type === "general"
+    // A general answer has no verdict vocabulary to look for: a plan, summary or brief may open with
+    // its title or heading. Only a pleasantry or a bare table row is not an opening.
+    ? firstLine.length > 0 && !/^(?:sure|here(?:'s| is)|i can|\|)/i.test(firstLine)
     : contract.type === "workflow_review"
     ? hasActionDirectOpening || hasWorkflowNoMutationOpening
     : hasActionDirectOpening;
@@ -202,8 +321,13 @@ export function validateFinalSynthesisShape(answer: string, contract: FinalSynth
   if (contract.type === "repo_audit") {
     if (!hasDirectOpening) missingSignals.push("direct_recommendation");
     if (!hasPath && !saysNoFileEvidence) missingSignals.push("file_or_no_file_evidence");
-    if (!/\bproven\b/i.test(text) || !/\binferred\b/i.test(text) || !/\bunknown\b/i.test(text)) missingSignals.push("proven_inferred_unknown");
+    const hasAuditProofLabels = /\bproven\b/i.test(text) && /\binferred\b/i.test(text) && /\bunknown\b/i.test(text);
+    if (!hasAuditProofLabels && !hasFactInferenceUnknownSeparation(text)) missingSignals.push("proven_inferred_unknown");
     if (!/\b(?:pnpm\.cmd|npm|tsx|tsc|playwright|test|verify|verification|command)\b/i.test(text)) missingSignals.push("next_tests");
+  }
+
+  if (contract.type === "repo_lookup") {
+    if (!hasPath && !saysNoFileEvidence) missingSignals.push("file_or_no_file_evidence");
   }
 
   if (contract.type === "web_research") {
@@ -213,7 +337,8 @@ export function validateFinalSynthesisShape(answer: string, contract: FinalSynth
     if (!hasUrl && !/\b(?:source|url|link).{0,60}(?:missing|unavailable|not found|weak)\b/i.test(text)) {
       missingSignals.push("links_or_missing_sources");
     }
-    if (!/\bproven\b/i.test(text) || !/\binferred\b/i.test(text) || !/\bunknown\b/i.test(text)) missingSignals.push("unknowns");
+    const hasProofLabels = /\bproven\b/i.test(text) && /\binferred\b/i.test(text) && /\bunknown\b/i.test(text);
+    if (!hasProofLabels && !hasFactInferenceUnknownSeparation(text)) missingSignals.push("unknowns");
   }
 
   if (contract.type === "capability_audit") {

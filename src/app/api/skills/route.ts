@@ -79,14 +79,19 @@ function buildConsolidationProposals(
     recommendedAction: string;
   }> = [];
 
+  // Every pair is compared, so tokenize each skill once rather than once per pair. With a few
+  // hundred skills this was most of the time the Skills page waited for.
+  const words = mutableSkills.map((skill) => ({
+    name: normalizedWords(`${skill.name} ${skill.label}`),
+    text: normalizedWords(`${skill.name} ${skill.label} ${skill.description}`),
+  }));
+
   for (let i = 0; i < mutableSkills.length; i += 1) {
     for (let j = i + 1; j < mutableSkills.length; j += 1) {
       const left = mutableSkills[i];
       const right = mutableSkills[j];
-      const leftText = normalizedWords(`${left.name} ${left.label} ${left.description}`);
-      const rightText = normalizedWords(`${right.name} ${right.label} ${right.description}`);
-      const nameScore = overlapScore(normalizedWords(`${left.name} ${left.label}`), normalizedWords(`${right.name} ${right.label}`));
-      const purposeScore = overlapScore(leftText, rightText);
+      const nameScore = overlapScore(words[i].name, words[j].name);
+      const purposeScore = overlapScore(words[i].text, words[j].text);
       const leftUsage = usage.get(left.id);
       const rightUsage = usage.get(right.id);
       const leftCount = (leftUsage?.agentCount ?? 0) + (leftUsage?.workflowCount ?? 0);

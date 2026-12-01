@@ -12,6 +12,7 @@ import { StreamingMarkdown } from "@/components/chat/streaming-markdown";
 import { MessageActions } from "@/components/chat/message-actions";
 import { ToolCallCard } from "@/components/chat/tool-call-card";
 import { LiveAgentActivity } from "@/components/chat/live-agent-activity";
+import { ExtensionSuggestionCard } from "@/components/chat/extension-suggestion-card";
 import { SessionSidebar, type ChatTeammateListItem } from "@/components/chat/session-sidebar";
 import { ComposerContextStrip } from "@/components/chat/composer-context";
 
@@ -744,7 +745,7 @@ export default function ChatPage() {
       ? "Type to queue or steer..."
       : isClarifying
         ? "Type confirm, edit, or cancel..."
-        : "Type a message...";
+        : "Type a message. / for commands, @ to attach context...";
 
   const applyRecoveredTurns = useCallback((turns: ChannelSessionTurn[], sessionId: string) => {
     setSessionTurns(turns);
@@ -986,6 +987,7 @@ export default function ChatPage() {
               sessionId?: string;
               clientTurnId?: string;
               token?: string;
+              reset?: boolean;
               role?: "user" | "assistant" | "system";
               content?: string;
               metadata?: Record<string, unknown>;
@@ -993,7 +995,11 @@ export default function ChatPage() {
             };
           };
           if (msg.type === "webchat:stream") {
-            const { sessionId: sid, token } = msg.data;
+            const { sessionId: sid, token, reset } = msg.data;
+            if (sid === currentSessionRef.current && reset) {
+              streamBufferRef.current = "";
+              setStreamingContent("");
+            }
             if (sid === currentSessionRef.current && typeof token === "string") {
               const cleaned = stripJunkFromToken(token);
               const { thinking, clean } = extractThinking(cleaned);
@@ -1038,15 +1044,20 @@ export default function ChatPage() {
             return;
           }
           if (msg.type === "webchat:tool") {
-            const { clientTurnId, phase, name, args, resultPreview } = msg.data as any;
+            const { sessionId: sid, phase, name, args, resultPreview } = msg.data as any;
+            // Events reach every open tab, so another conversation's tools must not show here.
+            if (sid && sid !== currentSessionRef.current) return;
             if (phase === "start") {
-              setLiveToolCards(prev => [...prev, { id: `${name}-${Date.now()}`, name, args, status: "running" }]);
+              setLiveToolCards(prev => [...prev, { id: `${name}-${prev.length}-${Date.now()}`, name, args, status: "running" }]);
             } else {
-              setLiveToolCards(prev => prev.map(c =>
-                c.name === name && c.status === "running"
-                  ? { ...c, status: phase === "done" ? "done" : "error", resultPreview }
-                  : c
-              ));
+              // Two running calls of one tool finish separately: settle only the oldest.
+              setLiveToolCards(prev => {
+                const index = prev.findIndex(c => c.name === name && c.status === "running");
+                if (index < 0) return prev;
+                const next = [...prev];
+                next[index] = { ...next[index], status: phase === "done" ? "done" : "error", resultPreview };
+                return next;
+              });
             }
             return;
           }
@@ -2055,10 +2066,13 @@ export default function ChatPage() {
     setMentionSuggestions([]);
   }, []);
 
-  const SUGGESTION_CHIPS = [
-    { label: "Show active workflows", message: "list workflows" },
-    { label: "Check channel health", message: "check channel health" },
-    { label: "Help me create a board task", message: "help me create a board task for tracking our next feature" },
+  // Each starter opens a request to finish in the composer. Sending one directly
+  // would run a generic task, and a new workspace has nothing to report on yet.
+  const STARTER_PROMPTS = [
+    { label: "Automate a repeating task", prompt: "Build a workflow that " },
+    { label: "Research with sources", prompt: "Research and cite sources on " },
+    { label: "Design a page", prompt: "Design a responsive page for " },
+    { label: "Plan and track work", prompt: "Break this into board tasks with owners: " },
   ];
 
   const returnTo = useMemo(() => {
@@ -2071,6 +2085,16 @@ export default function ChatPage() {
     const segment = returnTo.split(/[?#]/)[0].split("/").filter(Boolean).at(-1) || "workspace";
     return segment === "designs" ? "Design Studio" : segment.charAt(0).toUpperCase() + segment.slice(1);
   }, [returnTo]);
+
+  // The user message behind the latest finished answer, for the extension suggestion card.
+  const suggestionSource = useMemo(() => {
+    if (loading || messages.length === 0) return null;
+    if (messages[messages.length - 1].role !== "assistant") return null;
+    for (let index = messages.length - 2; index >= 0; index -= 1) {
+      if (messages[index].role === "user") return { id: messages[index].id, content: messages[index].content };
+    }
+    return null;
+  }, [loading, messages]);
 
   const lastAssistantMessageId = useMemo(
     () => {
@@ -2346,22 +2370,29 @@ export default function ChatPage() {
                     <MessageSquare className="mx-auto mb-4 h-10 w-10 opacity-50" />
                     <p className="text-sm font-medium text-foreground">What can I help with?</p>
                     <div className="mt-4 flex flex-wrap justify-center gap-2">
-                      {SUGGESTION_CHIPS.map((chip) => (
+                      {STARTER_PROMPTS.map((starter) => (
                         <Button
-                          key={chip.label}
+                          key={starter.label}
                           type="button"
                           variant="outline"
                           size="sm"
                           className="h-8 rounded-full px-4 text-xs"
                           disabled={loading}
-                          onClick={() => void sendMessage(chip.message)}
+                          onClick={() => {
+                            setInput(starter.prompt);
+                            const composer = document.querySelector<HTMLTextAreaElement>("textarea[data-chat-composer]");
+                            if (composer) {
+                              composer.focus();
+                              requestAnimationFrame(() => composer.setSelectionRange(starter.prompt.length, starter.prompt.length));
+                            }
+                          }}
                         >
-                          {chip.label}
+                          {starter.label}
                         </Button>
                       ))}
                     </div>
                     <p className="mt-4 text-xs">
-                      Or type any question — <code>show commands</code>, <code>check channel health</code>, or just ask.
+                      Or just ask. Nothing changes in your workspace without your confirmation.
                     </p>
                   </div>
                 </div>
@@ -2383,6 +2414,14 @@ export default function ChatPage() {
                   />
                 ))
               )}
+              {suggestionSource ? (
+                <ExtensionSuggestionCard
+                  sessionId={currentSession}
+                  message={suggestionSource.content}
+                  messageKey={suggestionSource.id}
+                  agentId={sessionAgentId ?? defaultAgentId}
+                />
+              ) : null}
               {loading && (
                 <div className="flex justify-start">
                   <div className="w-full max-w-[86%] space-y-2">
@@ -2747,6 +2786,7 @@ export default function ChatPage() {
                       sendMessage();
                     }
                   }}
+                  data-chat-composer
                   placeholder={readOnlyWatch ? "Read-only watch window" : composerPlaceholder}
                   disabled={composerLocked}
                   rows={1}

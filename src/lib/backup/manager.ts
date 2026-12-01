@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import Database from "better-sqlite3";
+import { getAppVersion } from "@/lib/app-version";
 
 export type BackupManifestFile = {
   path: string;
@@ -62,19 +63,9 @@ const WORKSPACE_DIR = path.join(DATA_DIR, "workspace");
 const MEMORIES_DIR = path.join(DATA_DIR, "memories");
 const LOGS_DIR = path.join(DATA_DIR, "logs");
 const MANIFEST_NAME = "manifest.json";
-const PACKAGE_JSON_PATH = path.resolve("./package.json");
 
 function ensureBackupsDir(): void {
   fs.mkdirSync(BACKUPS_DIR, { recursive: true });
-}
-
-function getAppVersion(): string {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, "utf8")) as { version?: string };
-    return parsed.version || "0.0.0";
-  } catch {
-    return "0.0.0";
-  }
 }
 
 function formatBackupId(date = new Date()): string {

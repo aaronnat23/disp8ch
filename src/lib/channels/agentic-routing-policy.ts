@@ -1,4 +1,7 @@
 import { isCrossSurfaceAppMutationRequest, isBoardTaskMutationRequest } from "./cross-tab-intent";
+import { stripProhibitedEditPhrases } from "./edit-prohibition";
+
+export { stripProhibitedEditPhrases };
 
 export type AgenticMode =
   | "none"
@@ -170,6 +173,45 @@ export function isCertainDeterministic(message: string, context: RoutingContext)
   return { kind: "none", reason: "Not certain deterministic." };
 }
 
+const EXTERNAL_WEB_PHRASING_PATTERNS: RegExp[] = [
+  /\bhttps?:\/\/\S+/i,
+  /\b(?:web|online|internet)\b/i,
+  /\bpublic\s+(?:web|internet|sources?|docs?|documentation|reports?|pages?|discussion)\b/i,
+  /\b(?:official|upstream|vendor|third[-\s]party|external)\s+(?:docs?|documentation|sources?|sites?|websites?|changelogs?|release\s+notes|references?)\b/i,
+];
+
+/** A capitalised product-like name that is not just the first word of a sentence. */
+function mentionsNamedExternalProduct(message: string): boolean {
+  for (const sentence of String(message || "").split(/(?<=[.!?])\s+|\n+/)) {
+    const words = sentence.trim().split(/\s+/).slice(1);
+    if (words.some((word) => /^[A-Z][A-Za-z0-9]{2,}(?:\.[A-Za-z0-9]+)*[,.;:?!)]*$/.test(word) && !/^(?:I|API|JSON|URL|CLI|UI|UX|SQL|HTTP|HTTPS|TODO|README|CSV|HTML|CSS)\b/.test(word))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Capitalised name-like tokens, ignoring the first word of each sentence ("Which", "Cite", "Do"). */
+function countNamedEntities(message: string): number {
+  let count = 0;
+  for (const sentence of String(message || "").split(/(?<=[.!?])\s+|\n+/)) {
+    const rest = sentence.trim().split(/\s+/).slice(1).join(" ");
+    count += (rest.match(/\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\b/g) || []).length;
+  }
+  return count;
+}
+
+/**
+ * True when a repo-scoped question still needs the public web. Words like release, version, docs,
+ * source, citation or changelog are ordinary repo vocabulary ("test:release", "cite the file") and
+ * do not count on their own.
+ */
+export function hasExternalWebPhrasing(message: string): boolean {
+  const m = String(message || "");
+  if (EXTERNAL_WEB_PHRASING_PATTERNS.some((pattern) => pattern.test(m))) return true;
+  return /\b(?:latest|newest|current|recent|up[-\s]to[-\s]date)\b/i.test(m) && mentionsNamedExternalProduct(m);
+}
+
 /**
  * Derives structural task hints from the user message. Hints help the
  * universal agentic planner; they never decide whether to use agentic mode.
@@ -181,7 +223,8 @@ export function inferTaskHints(message: string, context: RoutingContext): Agenti
   const surfaces: string[] = [];
   const hint: AgenticTaskHint = { rawSignals: [], requestedSurfaces: [] };
   const codeFileMentioned = /\b(?:file|existing\s+file|src\/|server\/|scripts\/|components\/|lib\/|app\/|[\w.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|html|css|py|go|rs|java|cs|php|rb|sql|yml|yaml))\b/i.test(m);
-  const codeChangeIntent = /\b(?:edit|modify|update|change|patch|fix|replace|implement|create\s+or\s+update|create|write|diff|unified\s+diff|regression\s+test)\b/i.test(ml);
+  // A prohibition ("do not edit files") is not an edit request: judge intent on what remains.
+  const codeChangeIntent = /\b(?:edit|modify|update|change|patch|fix|replace|implement|create\s+or\s+update|create|write|diff|unified\s+diff|regression\s+test)\b/i.test(stripProhibitedEditPhrases(ml));
   const proposalOnlyCodeIntent = /\b(?:do\s+not\s+(?:edit|modify|update|change|patch|fix|write|create)|without\s+(?:editing|modifying|writing|creating)|proposal|propose|draft\s+(?:a\s+)?patch|produce\s+(?:a\s+)?(?:minimal\s+)?(?:unified\s+)?diff)\b/i.test(ml);
 
   const explicitRepoScope =
@@ -192,8 +235,12 @@ export function inferTaskHints(message: string, context: RoutingContext): Agenti
     hint.likelyNeedsRepo = true;
     signals.push("repo-or-codebase-mention");
   }
+  const bareWebWords = /\b(?:current|latest|recent|today|web|online|source|citation|link|docs?|documentation|release|version|changelog)\b/i.test(ml);
   if (
-    /\b(?:current|latest|recent|today|web|online|source|citation|link|docs?|documentation|release|version|changelog)\b/i.test(ml) ||
+    // Inside an explicitly repo-scoped question those words are repo vocabulary; require real
+    // external-web phrasing (a URL, "online", public/official docs, latest <named product>).
+    (bareWebWords && (!explicitRepoScope || hasExternalWebPhrasing(m))) ||
+    (explicitRepoScope && /\bhttps?:\/\/\S+/i.test(m)) ||
     /\bpublic\s+(?:web|internet|sources?|docs?|documentation|reports?|pages?|discussion)\b/i.test(ml)
   ) {
     hint.likelyNeedsWeb = true;
@@ -381,8 +428,9 @@ export function decideAgenticRouting(message: string, context: RoutingContext): 
     /\b(?:repo|repository|codebase|workspace|src|server|scripts|this\s+app|this\s+project|this\s+code)\b/i.test(ml) &&
     !/\b(?:can\s+(?:this|it)|does\s+(?:this|it)|is\s+(?:this|it)\s+(?:able|capable|supported)|configured|available|supported|planned)\b/i.test(ml)
   ) {
+    // This branch is repo-scoped by construction, so only real external-web phrasing makes it mixed.
     return policyFromMode(
-      /\b(?:current|latest|web|online|source|citation|link|docs?|documentation)\b/i.test(ml) ||
+      (/\b(?:current|latest|web|online|source|citation|link|docs?|documentation)\b/i.test(ml) && hasExternalWebPhrasing(m)) ||
       /\bpublic\s+(?:web|internet|sources?|docs?|documentation|reports?|pages?|discussion)\b/i.test(ml)
         ? "mixed"
         : "repo_inspection",
@@ -460,8 +508,13 @@ export function decideAgenticRouting(message: string, context: RoutingContext): 
     );
   }
 
+  // A question explicitly scoped to this repo that never points at the outside web is answered from
+  // the repo. Capitalised words in it (sentence starts, identifiers) must not read as external products.
+  const repoScopedWithoutWeb = taskHints.likelyNeedsRepo === true && taskHints.likelyNeedsWeb !== true;
+
   // ── Product compatibility / conflicting sources ─────────────────────
   if (
+    !repoScopedWithoutWeb &&
     /\b(?:whether|does|do|can|is|are|support|connect|work\s+with|compatible|integration|interoperab)\b/i.test(ml) &&
     /\b(?:currently|now|today|at\s+the\s+moment|right\s+now)\b/i.test(ml) &&
     /\b(?:[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*|[a-z]+\.(?:dev|ai|io|chat|studio|com))\b/.test(m)
@@ -502,8 +555,9 @@ export function decideAgenticRouting(message: string, context: RoutingContext): 
 
   // ── Named-entity evidence requests ─────────────────────────────────
   if (
+    !repoScopedWithoutWeb &&
     /\b(?:compare|versus|vs|alternative|recommend|best|which)\b/i.test(ml) &&
-    (m.match(/\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\b/g) || []).length >= 2
+    countNamedEntities(m) >= 2
   ) {
     return policyFromMode(
       "web_research",
@@ -551,8 +605,9 @@ export function decideAgenticRouting(message: string, context: RoutingContext): 
 
   // ── Multi-step setup with product names ────────────────────────────
   if (
+    !repoScopedWithoutWeb &&
     /\b(?:walk\s+(?:me\s+)?through|step\s+by\s+step|guide|tutorial|set\s+up|install|configure|getting\s+started)\b/i.test(ml) &&
-    (m.match(/\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\b/g) || []).length >= 2
+    countNamedEntities(m) >= 2
   ) {
     return policyFromMode(
       "web_research",

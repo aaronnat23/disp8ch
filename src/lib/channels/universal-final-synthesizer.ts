@@ -1,6 +1,9 @@
 import type { ModelProvider } from "@/types/model";
-import { callModel } from "@/lib/agents/multi-provider";
+import { callModel, streamModel } from "@/lib/agents/multi-provider";
+import { PRECISION_REASONING_TOKEN_ALLOWANCE, withPrecisionReasoning } from "@/lib/agents/provider-routing";
+import { asksForOfficialSourcesOnly } from "@/lib/channels/source-scope";
 import {
+  formatFileEvidenceForSynthesis,
   summarizeDossierForFinalAnswer,
   type UniversalEvidenceDossier,
 } from "@/lib/channels/universal-evidence-dossier";
@@ -19,6 +22,9 @@ import {
   isRepoSecurityAuditRequest,
 } from "@/lib/channels/repo-audit-discipline";
 import { buildConcisionGuard } from "@/lib/channels/answer-shape";
+import { isRepoFactLookupRequest } from "@/lib/channels/repo-lookup-intent";
+import { EXPLICIT_COUNT_REQUEST, analyticalAnswerInstruction } from "@/lib/channels/analytical-answer";
+import { findCapabilityVerdictContradiction } from "@/lib/channels/capability-verdict-consistency";
 import {
   asksForBriefResponse,
   extractRequestedAnswerSections,
@@ -40,6 +46,11 @@ export type SynthesizerInput = {
   routeMetadata?: Record<string, unknown>;
   finalSynthesisContract?: FinalSynthesisContract;
   maxTokens?: number;
+  /**
+   * Streams the answer as it is written. Called with each text delta; the caller
+   * decides how to replace any draft already on screen.
+   */
+  onToken?: (token: string) => void;
 };
 
 export type SynthesizerResult = {
@@ -176,7 +187,7 @@ function answerHasCapabilityStateContradiction(answer: string): boolean {
     /\bconfigured\s*\/?\s*callable\s+now\b[^\n]{0,80}(?:✅|yes|callable)|(?:✅|yes)[^\n]{0,80}\bcallable\s+now\b/i.test(text);
   const negativeRow =
     /\bconfigured\s*\/?\s*callable\s+now\b[^\n]{0,80}(?:❌|no|not configured|unknown)|(?:❌|no)[^\n]{0,80}\bcallable\s+now\b/i.test(text);
-  return (blanketNegative && positiveRow) || (blanketPositive && negativeRow);
+  return (blanketNegative && positiveRow) || (blanketPositive && negativeRow) || findCapabilityVerdictContradiction(text) !== null;
 }
 
 function normalizeSectionLabel(section: string): string {
@@ -239,6 +250,26 @@ function asksForRepoAuditOrCommands(input: {
   return { criterionAudit, securityAudit, nativeCommands };
 }
 
+/**
+ * The final pass that re-checks an exact repository lookup or count against the file text that was
+ * read: the request needs an exact answer, the dossier holds a successful read with file text, and
+ * the draft is long enough to be an answer. `shouldRunSynthesizer` runs the pass on this condition,
+ * and the agentic runtime skips its critic on the same one, because the pass already corrects the
+ * draft against that text. Both call this function so they cannot drift apart.
+ */
+export function precisionPassWillRun(input: {
+  message: string;
+  contractType?: string;
+  dossier: UniversalEvidenceDossier;
+  draft: string;
+}): boolean {
+  if (!input.draft || input.draft.trim().length < 80) return false;
+  return (
+    asksForPreciseAnswer(input.message, input.contractType) &&
+    input.dossier.items.some((item) => item.ok && Boolean(item.contentExcerpt))
+  );
+}
+
 export function shouldRunSynthesizer(input: {
   message?: string;
   draft: string;
@@ -247,6 +278,20 @@ export function shouldRunSynthesizer(input: {
   critic?: UniversalCriticReport | null;
 }): boolean {
   if (!input.draft || input.draft.trim().length < 80) return false;
+  // An exact repository lookup or count with real file text in evidence gets one final pass that
+  // re-checks the draft against that text (with light reasoning; see runFinalSynthesizer). The tool
+  // loop runs with reasoning off, which is where off-by-one counts and misread exceptions came from.
+  const lookupMessage = input.message ?? input.dossier.request ?? "";
+  if (
+    precisionPassWillRun({
+      message: lookupMessage,
+      contractType: isRepoFactLookupRequest(lookupMessage) ? "repo_lookup" : undefined,
+      dossier: input.dossier,
+      draft: input.draft,
+    })
+  ) {
+    return true;
+  }
   const text = requestText(input);
   const requestedSections = extractRequestedAnswerSections(input.message ?? input.dossier.request);
   if (!answerHasRequestedSectionStructure(input.draft, requestedSections)) return true;
@@ -328,9 +373,14 @@ export async function runFinalSynthesizer(input: SynthesizerInput): Promise<Synt
     maxChars: sourceCategoryRequest || researchSourceLens || capabilityStateRequest || repoAudit.criterionAudit || repoAudit.securityAudit ? 6500 : 2400,
   });
   const rankedEvidence = formatRankedEvidenceForPrompt(input.dossier, 10);
+  // The dossier summary above carries only a few claim lines per tool result. File content that was
+  // actually read goes in verbatim, with real line numbers, so counts and citations come from the
+  // file and not from a preview.
+  const fileEvidence = formatFileEvidenceForSynthesis(input.dossier);
   const concisionGuard = buildConcisionGuard(input.message);
   const draft = String(input.draft || "").trim();
   const synthBudget = input.maxTokens ?? 4500;
+  const precisionAnswer = asksForPreciseAnswer(input.message ?? "", input.finalSynthesisContract?.type);
   const notes: string[] = [];
   const richEvidence =
     input.dossier.coverage.web >= 8 ||
@@ -344,7 +394,7 @@ export async function runFinalSynthesizer(input: SynthesizerInput): Promise<Synt
   }
 
   try {
-    const result = await callModel({
+    const synthesisRequest = {
       provider: input.provider as ModelProvider,
       modelId: input.modelId,
       apiKey: input.apiKey,
@@ -365,6 +415,9 @@ export async function runFinalSynthesizer(input: SynthesizerInput): Promise<Synt
         input.safetyBoundary ? `Safety boundary: ${input.safetyBoundary}` : "",
         input.routeMetadata?.routeSource ? `Route source: ${String(input.routeMetadata.routeSource)}` : "",
         `Evidence dossier summary:\n${dossierSummary}`,
+        fileEvidence
+          ? `File evidence read during the investigation (verbatim; the leading numbers are real line numbers, and a bracketed note marks anything that was not shown):\n${fileEvidence}\nCount entries and cite lines from these numbered lines. Do not describe a read as truncated unless a "not shown" note above says so.`
+          : "",
         `Ranked evidence preference:\n${rankedEvidence}`,
         `Concision guard:\n${concisionGuard.instruction}\nTarget length: ${concisionGuard.targetWords}. Risk limit: ${concisionGuard.riskLimit}. Test/command limit: ${concisionGuard.testLimit}.`,
         "Exact-token discipline: preserve exact model IDs, package names, file names, versions, and commands from the user request. If evidence does not support the exact requested token, say that directly instead of substituting a similar token.",
@@ -372,7 +425,7 @@ export async function runFinalSynthesizer(input: SynthesizerInput): Promise<Synt
           ? `Final synthesis contract:\n${input.finalSynthesisContract.instructions}\nRequired signals: ${input.finalSynthesisContract.requiredSignals.join(", ")}`
           : "",
         input.critic
-          ? `Critic report:\nscores=${JSON.stringify(input.critic.scores)}\nfindings=${input.critic.findings.join("; ")}\nmissing=${input.critic.missingEvidence.join("; ")}\nrepair=${input.critic.repairInstruction || "—"}`
+          ? `Critic report (review notes, not evidence — never state that a file was inspected, read or verified unless the evidence above shows it was):\nscores=${JSON.stringify(input.critic.scores)}\nfindings=${input.critic.findings.join("; ")}\nmissing=${input.critic.missingEvidence.join("; ")}\nrepair=${input.critic.repairInstruction || "—"}`
           : "",
         richEvidence && !/\b(?:short|brief|concise|one paragraph|tl;dr)\b/i.test(input.message)
           ? "Depth instruction: this was an evidence-rich investigation. Keep a substantive answer; prefer roughly 4k-8k characters unless the user's request clearly needs less."
@@ -383,8 +436,11 @@ export async function runFinalSynthesizer(input: SynthesizerInput): Promise<Synt
         !sourceCategoryRequest && researchSourceLens
           ? "Research source-lens instruction: this is an evidence-backed web research answer even though the user did not explicitly ask for a source-category table. Preserve source quality in the prose: distinguish official/primary evidence from product/runtime docs and community/third-party reports where the dossier supports it; include visible References; include concise risks/tradeoffs or evidence limits when relevant; do not make exact version/model/package recommendations stronger than the cited evidence supports. Use a table only if it makes the answer clearer."
           : "",
+        asksForOfficialSourcesOnly(input.message ?? "")
+          ? "Official-sources instruction: the user asked for official documentation. Keep facts and links from official/primary documentation only; remove any third-party, blog or community source from the draft, and where official documentation does not cover a point, say so and label the reasoning as inference."
+          : "",
         capabilityStateRequest
-          ? "Capability-state instruction: explicitly separate implemented/code exists, configured/callable now, active fallback if any, and planned/missing. Keep the opening verdict consistent with every capability row. Tool registration and package declaration alone do not prove live runtime callability; require app-state or live-probe evidence and otherwise say conditional/unknown. Cite source/config/app-state files from the dossier. Exclude prior comparison reports, previous run outputs, and docs/improvements artifacts from the evidence table. If commands are useful, use Windows-native cmd/PowerShell and pnpm.cmd forms only."
+          ? "Capability-state instruction: explicitly separate implemented/code exists, configured/callable now, active fallback if any, and planned/missing. Keep the opening verdict consistent with every capability row. Tool registration and package declaration alone do not prove live runtime callability; require app-state or live-probe evidence and otherwise say conditional/unknown. A probe of one tool says nothing about another: do not infer a different tool's backend or callability from it, and mark anything not probed or read as not verified. Cite source/config/app-state files from the dossier. Exclude prior comparison reports, previous run outputs, and docs/improvements artifacts from the evidence table. If commands are useful, use Windows-native cmd/PowerShell and pnpm.cmd forms only."
           : "",
         requestedSections.length > 0
           ? `Requested-section instruction: use these headings in this exact order: ${requestedSections.join(", ")}. Honor every semantic count in the labels. Do not add substitute recommendation, tradeoff, evidence, or source-category sections.`
@@ -398,11 +454,20 @@ export async function runFinalSynthesizer(input: SynthesizerInput): Promise<Synt
         !repoAudit.criterionAudit && repoAudit.nativeCommands
           ? `Repo-native command instruction:\n${formatRepoNativeCommandGuidance()}`
           : "",
+        precisionAnswer && EXPLICIT_COUNT_REQUEST.test(input.message ?? "")
+          ? `Counting method:\n${analyticalAnswerInstruction("count")}`
+          : "",
         `Draft answer:\n${draft.slice(0, 12_000)}`,
       ].filter(Boolean).join("\n\n"),
-      maxTokens: synthBudget,
+      maxTokens: precisionAnswer ? synthBudget + PRECISION_REASONING_TOKEN_ALLOWANCE : synthBudget,
       temperature: 0.1,
-    });
+    };
+    // Exact lookups and counts get light reasoning on this one no-tool call; everything else keeps
+    // the fast default. The tool loop before this call is unchanged.
+    const runSynthesis = () => input.onToken
+      ? streamModel(synthesisRequest, input.onToken)
+      : callModel(synthesisRequest);
+    const result = precisionAnswer ? await withPrecisionReasoning(runSynthesis) : await runSynthesis();
     const cleaned = stripJsonFence(result.response || "").trim();
     if (cleaned.length >= 80) {
       return { answer: cleaned, usedSynthesizer: true, notes };
@@ -424,4 +489,13 @@ export function criticScoreIsStrong(scores: UniversalCriticScore, threshold = 2.
     scores.conciseEnough
   ) / 7;
   return avg >= threshold;
+}
+
+/**
+ * A final answer where exactness matters more than a few seconds: a direct repository fact lookup,
+ * or an explicit count ("exactly how many", "how many", "number of").
+ */
+export function asksForPreciseAnswer(message: string, contractType?: string): boolean {
+  if (contractType === "repo_lookup") return true;
+  return EXPLICIT_COUNT_REQUEST.test(String(message || ""));
 }

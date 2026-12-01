@@ -66,14 +66,18 @@ export type InstallExternalSkillPackInput = {
   ref?: string | null;
 };
 
-const EXTERNAL_ROOT = path.resolve("data", "skills-external");
+/** data/skills-external, or SKILLS_EXTERNAL_PATH when it is set. Read at call time. */
+export function getExternalSkillPackRoot(): string {
+  return path.resolve(process.env.SKILLS_EXTERNAL_PATH || path.join("data", "skills-external"));
+}
 const MANIFEST_FILE = "disp8ch.skill-pack.json";
 const INSTALL_METADATA_FILE = "disp8ch.install.json";
 const SKIP_DIR_NAMES = new Set([".git", "node_modules", ".next", "dist", "coverage"]);
 
 function ensureExternalRoot(): string {
-  fs.mkdirSync(EXTERNAL_ROOT, { recursive: true });
-  return EXTERNAL_ROOT;
+  const root = getExternalSkillPackRoot();
+  fs.mkdirSync(root, { recursive: true });
+  return root;
 }
 
 function sanitizeInstallDirName(skillPackId: string): string {
@@ -432,11 +436,12 @@ function inferInstallFromRoot(rootDir: string): ExternalSkillPackInstall | null 
 }
 
 export function listExternalSkillPacks(): ExternalSkillPackInstall[] {
-  if (!fs.existsSync(EXTERNAL_ROOT)) return [];
+  const externalRoot = getExternalSkillPackRoot();
+  if (!fs.existsSync(externalRoot)) return [];
   const installs: ExternalSkillPackInstall[] = [];
-  for (const entry of fs.readdirSync(EXTERNAL_ROOT, { withFileTypes: true })) {
+  for (const entry of fs.readdirSync(externalRoot, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
-    const rootDir = path.join(EXTERNAL_ROOT, entry.name);
+    const rootDir = path.join(externalRoot, entry.name);
     const install = inferInstallFromRoot(rootDir);
     if (install) installs.push(install);
   }
@@ -458,7 +463,7 @@ export function installExternalSkillPack(input: InstallExternalSkillPackInput): 
     }
 
     const existing = getExternalSkillPack(manifest.id);
-    const installDir = path.join(EXTERNAL_ROOT, sanitizeInstallDirName(manifest.id));
+    const installDir = path.join(getExternalSkillPackRoot(), sanitizeInstallDirName(manifest.id));
 
     if (existing?.rootDir && path.resolve(existing.rootDir) !== path.resolve(installDir)) {
       removeTree(existing.rootDir);

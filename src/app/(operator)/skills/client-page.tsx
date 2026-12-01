@@ -681,7 +681,7 @@ export default function SkillsPage() {
             <div className="flex items-center gap-2">
               <Button size="sm" onClick={() => setShowCatalog(true)}>Browse skills</Button>
               <Button size="sm" variant="outline" asChild>
-                <Link href="/extensions">Manage extension sources</Link>
+                <Link href="/extensions">Manage extensions</Link>
               </Button>
               <Button size="sm" variant="outline" asChild>
                 <Link href="/mcp">Manage MCP servers</Link>

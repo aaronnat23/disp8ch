@@ -144,6 +144,19 @@ function syncHierarchySnapshotSoon(): void {
     });
 }
 
+/**
+ * Which agents have an extension on decides whether its MCP servers run and which agents may
+ * call them. Resync after a change. Only the process that runs MCP servers connects them; any
+ * other (the CLI) just updates the stored records.
+ */
+function syncExtensionServersSoon(): void {
+  void Promise.all([import("@/lib/mcp/registry"), import("@/lib/extensions/lifecycle")])
+    .then(([mcp, lifecycle]) => lifecycle.applyExtensionServerChanges({ connectServers: mcp.hasMcpSyncRun() }))
+    .catch(() => {
+      // Ignore: the next MCP sync reconciles the same records.
+    });
+}
+
 function normalizeAgentId(raw: string): string {
   const normalized = raw
     .trim()
@@ -602,6 +615,9 @@ export function updateAgent(agentId: string, input: UpdateAgentInput): AgentReco
   ensureDefaultAgent();
   const updated = getAgentById(agentId)!;
   syncHierarchySnapshotSoon();
+  if (JSON.stringify(updated.enabledExtensions) !== JSON.stringify(existing.enabledExtensions)) {
+    syncExtensionServersSoon();
+  }
   return updated;
 }
 
@@ -622,6 +638,7 @@ export function deleteAgent(agentId: string): void {
   try { db.prepare("DELETE FROM heartbeat_run_events WHERE agent_id = ?").run(agentId); } catch { /* ignore */ }
   ensureDefaultAgent();
   syncHierarchySnapshotSoon();
+  if (existing.enabledExtensions.length > 0) syncExtensionServersSoon();
 }
 
 export function setAgentDisabledTools(agentId: string, disabledTools: string[]): AgentRecord {

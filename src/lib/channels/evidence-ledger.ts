@@ -48,18 +48,30 @@ function extractLocator(toolName: string, kind: EvidenceKind, args: Record<strin
   return toolName;
 }
 
+function itemFromLedgerEntry(toolName: string, ledgerEntry: EvidenceLedgerEntry): EvidenceItem {
+  return {
+    kind: ledgerEntry.kind === "web_source" ? "web_fetch" : ledgerEntry.kind as EvidenceKind,
+    title: ledgerEntry.title || toolName,
+    locator: ledgerEntry.canonicalLocator,
+    summary: ledgerEntry.summary,
+    confidence: ledgerEntry.confidence === "failed" ? "partial" : ledgerEntry.confidence,
+    ledgerEntry,
+  };
+}
+
+/**
+ * Every evidence item one tool result yields. A multi-page web_extract yields one item per page, so
+ * a citation of its second or third page is recognised as fetched, not only the first.
+ */
+export function createEvidenceItems(toolName: string, args: Record<string, unknown>, output: string): EvidenceItem[] {
+  const ledgerEntries = createEvidenceFromToolResult({ tool: toolName, args, output });
+  if (ledgerEntries.length > 0) return ledgerEntries.map((entry) => itemFromLedgerEntry(toolName, entry));
+  return [createEvidenceItem(toolName, args, output)];
+}
+
 export function createEvidenceItem(toolName: string, args: Record<string, unknown>, output: string): EvidenceItem {
   const ledgerEntry = createEvidenceFromToolResult({ tool: toolName, args, output })[0];
-  if (ledgerEntry) {
-    return {
-      kind: ledgerEntry.kind === "web_source" ? "web_fetch" : ledgerEntry.kind as EvidenceKind,
-      title: ledgerEntry.title || toolName,
-      locator: ledgerEntry.canonicalLocator,
-      summary: ledgerEntry.summary,
-      confidence: ledgerEntry.confidence === "failed" ? "partial" : ledgerEntry.confidence,
-      ledgerEntry,
-    };
-  }
+  if (ledgerEntry) return itemFromLedgerEntry(toolName, ledgerEntry);
   const text = String(output || "").replace(/\s+/g, " ").trim();
   const kind = inferKind(toolName, text);
   return {

@@ -544,7 +544,7 @@ async function runPollRound(params: {
         });
         const concerns = String(parsedJson?.concerns ?? "").trim().slice(0, 600);
         const confidence = clampConfidence(parsedJson?.confidence);
-        const costUsd = estimateCost(model.modelId, result.tokensIn, result.tokensOut);
+        const costUsd = estimateCost(model.modelId, result.tokensIn, result.tokensOut, result.cachedTokens ?? 0);
         const respondsTo = isDebate ? String(parsedJson?.responds_to ?? "").trim().slice(0, 400) || null : null;
         const changedMindRaw = isDebate ? String(parsedJson?.changed_mind ?? "").trim().toLowerCase() : null;
         const changedMind: CouncilOpinion["changedMind"] = isDebate

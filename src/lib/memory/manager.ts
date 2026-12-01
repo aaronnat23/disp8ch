@@ -1841,6 +1841,12 @@ export class MemorySearchManager {
     lane?: MemoryLane;
     /** Authoritative runtime scope. Never sourced from model arguments. */
     visibility?: MemoryVisibility;
+    /**
+     * false skips the model call that rewrites the query into variants. Background context that is
+     * injected before a turn uses this so it does not add a model round trip to every turn; an
+     * explicit memory search keeps the configured policy.
+     */
+    queryExpansion?: boolean;
   }): Promise<{ data: SearchResult[]; diagnostics: SearchDiagnostics | null }> {
     const visibility = options.visibility;
     if (visibility?.kind === "none") return { data: [], diagnostics: null };
@@ -1907,7 +1913,7 @@ export class MemorySearchManager {
 
     const expansionStartedAt = Date.now();
     const queryAssist =
-      searchPolicy.backend === "qmd-like" && searchPolicy.queryExpansionEnabled && !strongSignal
+      searchPolicy.backend === "qmd-like" && searchPolicy.queryExpansionEnabled && options.queryExpansion !== false && !strongSignal
         ? await this.planQueryVariants(query)
         : { rewrittenQuery: null, variants: [] };
     const expandedQueries = queryAssist.variants;

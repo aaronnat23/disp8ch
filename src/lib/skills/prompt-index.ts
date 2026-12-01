@@ -238,9 +238,21 @@ function extensionPromptSkills(): PromptSkill[] {
   }
 }
 
+/**
+ * Workspace and external-pack skill roots. They follow the same env overrides as the rest of the app
+ * (WORKSPACE_PATH, SKILLS_EXTERNAL_PATH), so an isolated instance never indexes another one's skills.
+ */
+export function promptSkillRoots(): { workspace: string; external: string } {
+  const workspaceRoot = String(process.env.WORKSPACE_PATH || "data/workspace").replace(/[\\/]+$/, "");
+  return {
+    workspace: `${workspaceRoot}/skills`,
+    external: process.env.SKILLS_EXTERNAL_PATH || "data/skills-external",
+  };
+}
+
 function workspacePromptSkills(): PromptSkill[] {
   return scanSkillTree({
-    rootPath: "data/workspace/skills",
+    rootPath: promptSkillRoots().workspace,
     source: "workspace",
     defaultCategory: "workspace",
   });
@@ -248,7 +260,7 @@ function workspacePromptSkills(): PromptSkill[] {
 
 function externalPackPromptSkills(): PromptSkill[] {
   return scanSkillTree({
-    rootPath: "data/skills-external",
+    rootPath: promptSkillRoots().external,
     source: "external",
     defaultCategory: "external",
   });

@@ -11,9 +11,11 @@
  * It is deliberately conservative: it only acts on explicit first-person "I
  * navigated/opened the browser / took a screenshot / clicked on the desktop"
  * style claims, never on neutral descriptions of what a capability can do.
+ * Given the registered tool names, it also checks past-tense claims that a
+ * named tool ran ("`take_screenshot` also ran successfully").
  */
 
-export type ToolEvidenceCategory = "browser" | "computer_use";
+export type ToolEvidenceCategory = "browser" | "computer_use" | "named_tool";
 
 export type ToolEvidenceVerifyResult = {
   answer: string;
@@ -60,6 +62,30 @@ const BROWSER_DISCLAIMER =
 const COMPUTER_DISCLAIMER =
   "I could not verify this with computer-use tools in this session, so treat any desktop-action detail as unconfirmed.";
 
+// A sentence that names a specific tool and says it ran ("The `take_screenshot` tool also ran
+// successfully"). Past tense only: "returns the path" describes what a tool does, not a run.
+const NAMED_TOOL_RUN_CLAIM =
+  /\b(?:ran|was\s+(?:run|called|invoked|executed|probed|tested|exercised)|executed|succeeded|completed\s+successfully|worked|returned)\b/i;
+const HYPOTHETICAL = /\b(?:would|could|can|may|might|if|when|once|should|will|until|unless|not\s+(?:run|called|probed|tested))\b/i;
+
+function toolCounted(name: string, used: Set<string>, browserOk: boolean, computerOk: boolean): boolean {
+  if (used.has(name)) return true;
+  // Browser and computer-use tools share one backend each and have aliases (browser_screenshot runs
+  // as browser_action), so any tool of the family counts, as in the checks above.
+  if (name.startsWith("browser_")) return browserOk;
+  if (name.startsWith("computer_")) return computerOk;
+  return false;
+}
+
+function unbackedNamedTools(sentence: string, known: Set<string>, used: Set<string>, browserOk: boolean, computerOk: boolean): string[] {
+  if (!NAMED_TOOL_RUN_CLAIM.test(sentence) || HYPOTHETICAL.test(sentence)) return [];
+  const named = new Set<string>();
+  for (const match of sentence.matchAll(/`?\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b`?/g)) {
+    if (known.has(match[1])) named.add(match[1]);
+  }
+  return [...named].filter((name) => !toolCounted(name, used, browserOk, computerOk));
+}
+
 function splitSentences(line: string): string[] {
   // Keep the delimiter with the sentence so rejoining is loss-free.
   const parts = line.match(/[^.!?]+[.!?]+|\s*[^.!?]+$/g);
@@ -72,15 +98,23 @@ function splitSentences(line: string): string[] {
  * @param answer the draft final answer
  * @param usedToolNames the tool names actually invoked during the turn
  */
-export function verifyToolEvidenceClaims(answer: string, usedToolNames: Iterable<string>): ToolEvidenceVerifyResult {
+export function verifyToolEvidenceClaims(
+  answer: string,
+  usedToolNames: Iterable<string>,
+  /** Registered tool names. When given, a sentence saying a named tool ran is checked too. */
+  knownToolNames?: Iterable<string>,
+): ToolEvidenceVerifyResult {
   const text = String(answer || "");
   if (!text.trim()) return { answer: text, changed: false, flagged: [] };
 
-  const browserOk = hasBrowserEvidence(usedToolNames);
-  const computerOk = hasComputerEvidence(usedToolNames);
-  if (browserOk && computerOk) return { answer: text, changed: false, flagged: [] };
+  const used = new Set([...usedToolNames].filter((name): name is string => typeof name === "string"));
+  const known = new Set(knownToolNames ? [...knownToolNames] : []);
+  const browserOk = hasBrowserEvidence(used);
+  const computerOk = hasComputerEvidence(used);
+  if (browserOk && computerOk && known.size === 0) return { answer: text, changed: false, flagged: [] };
 
   const flagged = new Set<ToolEvidenceCategory>();
+  const unrunTools = new Set<string>();
   const lines = text.split(/\r?\n/);
   const outLines: string[] = [];
 
@@ -98,6 +132,16 @@ export function verifyToolEvidenceClaims(answer: string, usedToolNames: Iterable
         // Drop the unsupported claim sentence; the disclaimer is appended once.
         continue;
       }
+      const unrun = known.size > 0 ? unbackedNamedTools(sentence, known, used, browserOk, computerOk) : [];
+      if (unrun.length > 0) {
+        flagged.add("named_tool");
+        unrun.forEach((name) => unrunTools.add(name));
+        // A whole sentence is dropped; a fragment (for example a table cell cut at a file name's dot)
+        // is kept and marked instead, so no surrounding text is lost.
+        if (/^\s*[A-Z`*]/.test(sentence) && /[.!?]\s*$/.test(sentence)) continue;
+        keptSentences.push(`${sentence.replace(/\s+$/, "")} (not run in this turn)`);
+        continue;
+      }
       keptSentences.push(sentence);
     }
     outLines.push(keptSentences.join(""));
@@ -109,6 +153,9 @@ export function verifyToolEvidenceClaims(answer: string, usedToolNames: Iterable
   const disclaimers: string[] = [];
   if (flagged.has("browser")) disclaimers.push(BROWSER_DISCLAIMER);
   if (flagged.has("computer_use")) disclaimers.push(COMPUTER_DISCLAIMER);
+  if (flagged.has("named_tool")) {
+    disclaimers.push(`I did not run ${[...unrunTools].map((name) => `\`${name}\``).join(", ")} in this turn, so any statement here that it ran is unconfirmed.`);
+  }
   next = `${next}\n\n${disclaimers.join(" ")}`.trim();
 
   return { answer: next, changed: true, flagged: [...flagged] };

@@ -47,7 +47,7 @@ import {
   sendTeamsMessage,
   sendTeamsTyping,
 } from "@/lib/channels/teams";
-import { resolveSecretValue } from "@/lib/secrets/store";
+import { resolveChannelCredential } from "@/lib/channels/channel-credentials";
 
 const log = logger.child("channels:runtime");
 
@@ -616,15 +616,16 @@ export function bindTeamsHandler(): void {
 }
 
 async function bootstrapChannelsFromEnvInternal(): Promise<void> {
-  const telegramToken = String(resolveSecretValue("TELEGRAM_BOT_TOKEN") ?? process.env.TELEGRAM_BOT_TOKEN ?? "").trim();
-  const discordToken = String(process.env.DISCORD_BOT_TOKEN ?? "").trim();
+  // Credentials saved from Settings (encrypted store) first, then .env.local.
+  const telegramToken = resolveChannelCredential("TELEGRAM_BOT_TOKEN");
+  const discordToken = resolveChannelCredential("DISCORD_BOT_TOKEN");
   const whatsappAutoConnect = isEnabled(String(process.env.WHATSAPP_AUTO_CONNECT ?? ""));
-  const slackBotToken = String(process.env.SLACK_BOT_TOKEN ?? "").trim();
-  const slackAppToken = String(process.env.SLACK_APP_TOKEN ?? "").trim();
-  const blueBubblesUrl = String(process.env.BLUEBUBBLES_URL ?? "").trim();
-  const blueBubblesPassword = String(process.env.BLUEBUBBLES_PASSWORD ?? "").trim();
-  const teamsAppId = String(process.env.TEAMS_APP_ID ?? "").trim();
-  const teamsAppPassword = String(process.env.TEAMS_APP_PASSWORD ?? "").trim();
+  const slackBotToken = resolveChannelCredential("SLACK_BOT_TOKEN");
+  const slackAppToken = resolveChannelCredential("SLACK_APP_TOKEN");
+  const blueBubblesUrl = resolveChannelCredential("BLUEBUBBLES_URL");
+  const blueBubblesPassword = resolveChannelCredential("BLUEBUBBLES_PASSWORD");
+  const teamsAppId = resolveChannelCredential("TEAMS_APP_ID");
+  const teamsAppPassword = resolveChannelCredential("TEAMS_APP_PASSWORD");
 
   if (telegramToken) {
     bindTelegramHandler();

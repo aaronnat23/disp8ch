@@ -1,5 +1,37 @@
 # Release Notes
 
+## 1.6.0 - 2026-12-01
+
+### Extensions you can install, update, and trust
+
+- Extension manifests now declare a version and a compatible app range. An incompatible extension stays installed but does not load, shows why, and recovers on its own once the app version fits.
+- Installing from a folder or git source starts with a preview that writes nothing, can be pinned to an expected content digest, and refuses unsafe git refs. Updates are staged and swapped, so a broken, incompatible, or blocked update keeps the working version.
+- Extensions can bring MCP servers. They follow the same per-agent scope and approval gates as other MCP servers.
+- The Extensions page was rebuilt around preview before install, scan warnings, one switch per agent, and confirmations before the first enable or a global change. WebChat suggests an installed extension only when a request explicitly needs it, and the suggestion can be dismissed.
+- A guide to writing an extension ships in `extensions/README.md` and in the in-app docs.
+
+### Control over every turn
+
+- Stop now closes in-flight model requests within a second, and no further model or tool call starts in a stopped turn, in WebChat and in surface assistants.
+- Each turn records its model calls, tokens, and cached tokens, with cache usage counted per provider.
+- Large tool outputs are stored only in the calling agent's own folder, memory tools never store their output, and stored files cannot be reached through symlinks.
+- Shell commands that time out also stop their child processes, and Windows argument quoting is consistent on every path.
+- Channel credentials entered in Settings (Telegram, Discord, Slack, BlueBubbles, Microsoft Teams) are saved to the encrypted secret store once the connection works, never copied into the process environment, take precedence over `.env.local`, and are removed on disconnect.
+
+### More grounded, faster answers
+
+- Answers worked out from evidence you supply, such as an incident diagnosis, no longer introduce figures, durations, or times the evidence does not state or directly imply; flagged sentences are rewritten. Diagnoses also skip an unnecessary reasoning pass and answer faster.
+- Exact repository lookups and counts are re-checked against the file text that was read, and each answer gets one final rewrite instead of two. Background memory context no longer adds a query-rewrite model call before every turn.
+- Plans for other products no longer inspect this repository or open with a forced verdict line or a generic "Answer" heading. Requested sections keep one heading style, and a format repair can no longer shorten a long answer into a summary.
+- Research answers keep a single linked source list, link the gathered pages they mention, and stay on official sources when official documentation is requested. Research answers and repository audits that already separate facts, inference, and unknowns no longer get a generic evidence block appended.
+- Capability answers keep their summary verdicts consistent with their own status rows and describe local probes precisely.
+- Background learning stays on the configured models, and DeepSeek models reached through OpenRouter keep reasoning off in tool loops, with light reasoning only for exact selection and count passes.
+- File search walks the whole tree, file tools refuse the database, memory index, and local secrets key, citations of workspace files that do not exist are removed, and credential masking covers more key names and deeply nested data.
+
+### Verification
+
+- Windows-native verification passed TypeScript, lint with no new warnings, the production build, and all 88 release suites.
+
 ## 1.5.0 - 2026-09-02
 
 ### Contextual discovery and durable teammates

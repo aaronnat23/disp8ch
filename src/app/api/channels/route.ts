@@ -88,7 +88,9 @@ import {
 } from "@/lib/security/admin";
 import { logger } from "@/lib/utils/logger";
 import { resetStaleProcessingTurns, processQueuedWebChatTurn, persistProgressEvent } from "@/lib/channels/turn-worker";
-import { abortTurn } from "@/lib/channels/turn-abort-registry";
+import { abortTurn, getAbortSignal as getTurnStopSignal, isTurnAborted as isTurnStopped } from "@/lib/channels/turn-abort-registry";
+import { enterTurnSignal } from "@/lib/agents/turn-usage-meter";
+import { appendTurnStream, flushTurnStream, resetTurnStream } from "@/lib/channels/turn-stream-buffer";
 import { routeRequestSmart } from "@/lib/agents/smart-routing";
 import { getAgentById } from "@/lib/agents/registry";
 import { getTeammateAgentForSession, sendTeammateMessage } from "@/lib/agents/teammates";
@@ -122,7 +124,7 @@ import {
 import { classifyDeepAudit } from "@/lib/channels/deep-audit-profile";
 import { buildDeepAuditOutline } from "@/lib/channels/deep-audit-outline";
 import { synthesizeDeepAuditAnswer, buildFallbackDeepAuditAnswer } from "@/lib/channels/deep-audit-synthesizer";
-import { enrichDeepSynthesisAnswer, shouldEnrich, classifyDepthTier, type DepthTier } from "@/lib/channels/deep-synthesis-enricher";
+import { enrichDeepSynthesisAnswer, synthesizeAnswerFromEvidenceContext, shouldEnrich, classifyDepthTier, type AnswerAcceptance, type DepthTier, type DraftRole } from "@/lib/channels/deep-synthesis-enricher";
 import { evaluateDeepAuditContract } from "@/lib/channels/deep-audit-contract";
 import { buildProviderOperationalGuidance } from "@/lib/agents/provider-operational-guidance";
 import { evaluateAnswerQuality } from "@/lib/channels/answer-quality-gate";
@@ -135,11 +137,15 @@ import {
 } from "@/lib/channels/code-task-lane";
 import { getModelConfig } from "@/lib/agents/model-router";
 import { executeTool } from "@/lib/engine/tools";
-import { deleteSecret, upsertSecret } from "@/lib/secrets/store";
+import { forgetChannelCredentials, saveChannelCredentials } from "@/lib/channels/channel-credentials";
 import { classifyBroadTask, shouldBypassBroadSynthesisForComposition, isFastCompositionTask, taskKindToLabel } from "@/lib/channels/broad-task-decision";
 import { collectBroadEvidence, mergeBroadEvidenceWithModelToolLedger, type BroadEvidencePack } from "@/lib/channels/broad-evidence-controller";
 import { evaluateBroadAnswerContract, formatBroadContractRepairInstruction, shouldAcceptRepairedAnswer } from "@/lib/channels/broad-answer-contract";
 import { buildSkillPackPrompt } from "@/lib/channels/skill-pack-registry";
+import { buildCompositionFormatRule } from "@/lib/channels/composition-format-rule";
+import { analyticalAnswerInstruction, analyticalKindUsesReasoning, classifyAnalyticalAnswer } from "@/lib/channels/analytical-answer";
+import { groundProvidedFigures } from "@/lib/channels/provided-figure-grounding";
+import { loadRecentWebChatContext } from "@/lib/channels/webchat-context";
 import { sanitizeFinalAnswer } from "@/lib/channels/final-answer-sanitizer";
 import { verifyToolEvidenceClaims } from "@/lib/channels/tool-evidence-verifier";
 import { evaluateOutputQuality } from "@/lib/channels/output-quality-contract";
@@ -164,8 +170,8 @@ import { determineTaskIntentContract } from "@/lib/channels/task-intent-contract
 import { isDesignStudioSurfaceAssistantRequest } from "@/lib/channels/surface-assistant-routing";
 import { applyRequestedOutputShape } from "@/lib/channels/output-shape-contract";
 import { evaluateSimpleCalculation } from "@/lib/channels/simple-calculator";
-import { asksForBriefResponse, enforceExplicitFormat, extractExplicitFormatConstraint } from "@/lib/channels/universal-answer-shape";
-import { buildWorkflowNodeCatalogResult } from "@/lib/channels/workflow-node-catalog";
+import { asksForBriefResponse, enforceExplicitFormat, extractExplicitFormatConstraint, extractRequestedAnswerSections, normalizeRequestedSectionHeadings } from "@/lib/channels/universal-answer-shape";
+import { buildWorkflowDesignContext, WORKFLOW_DESIGN_REQUIRED_SECTIONS } from "@/lib/channels/workflow-design-context";
 import { buildTurnPlanFromContract, buildTurnPlanWithLlm, shouldUseLlmTurnPlanner } from "@/lib/channels/turn-planner";
 import { arbitrateRouting } from "@/lib/channels/routing-arbiter";
 import {
@@ -180,44 +186,15 @@ import {
   isWorkflowNodeEditMutationIntent,
   isWorkflowScheduleMutationIntent,
 } from "@/lib/channels/app-action-eligibility";
-import { parseExplicitWorkflowRunRequest } from "@/lib/channels/workflow-run-intent";
+import { isExplicitWorkflowRunRequest, shouldUseWebChatAppActionLane } from "@/lib/channels/app-action-lane";
+import { decideTurnPlannerSkip } from "@/lib/channels/turn-planner-skip";
+import { appendReadOnlyBoundaryNote } from "@/lib/channels/read-only-boundary-note";
+import { decideAgenticRouting } from "@/lib/channels/agentic-routing-policy";
 import { runToolHeavyEvidenceCollection, buildToolHeavyEvidencePrompt, buildToolHeavyContractFallbackAnswer } from "@/lib/channels/tool-heavy-evidence-controller";
 import { evaluateToolHeavyAnswerContract } from "@/lib/channels/tool-heavy-answer-contract";
 
 export const dynamic = "force-dynamic";
 const log = logger.child("api:channels");
-
-function isExplicitWorkflowRunRequest(raw: string): boolean {
-  return parseExplicitWorkflowRunRequest(raw) !== null;
-}
-
-function shouldUseWebChatAppActionLane(raw: string): boolean {
-  const value = String(raw || "").trim();
-  if (!value) return false;
-  if (isExplicitWorkflowRunRequest(value)) return true;
-  if (isChannelSetupRequest(value)) return true;
-  if (isBoardTaskMutationRequest(value)) return true;
-  if (isCrossSurfaceAppMutationRequest(value)) return true;
-  // Workflow node-config edits ("change a node's prompt/url/model in workflow X") are
-  // confirmation-gated structured mutations — route them through the app-action lane.
-  if (isWorkflowCreateMutationIntent(value)) return true;
-  if (isWorkflowActivationMutationIntent(value)) return true;
-  if (isWorkflowChannelWriteIntent(value)) return true;
-  if (isWorkflowNodeEditMutationIntent(value)) return true;
-  if (isWorkflowScheduleMutationIntent(value)) return true;
-  const appSurface =
-    /\b(?:org(?:anization)?s?|hierarchy|teams?|crews?|agents?|boards?|tasks?|workflows?|flows?|automations?|channels?|schedules?|cron|goals?|objectives?|milestones?|templates?)\b/i.test(value);
-  const writeOrSetup =
-    /\b(?:create|generate|make|build|add|connect|schedule|set\s*up|setup|assemble|prepare|configure|improve|fix|optimi[sz]e|put|assign|link|attach|apply|switch|change|update|rename|run|execute|have)\b/i.test(value);
-  const peopleDirectedHandoff =
-    /\b(?:have|ask|get|run|let)\s+(?:the\s+)?(?:team|council|org(?:anization)?|crew|agents?|analysts?|researchers?)\s+(?:to\s+)?(?:debate|discuss|deliberate|coordinate|route|assign)\b/i.test(value) &&
-    /\b(?:record|track|put|create|make|add|save)\b/i.test(value) &&
-    /\b(?:decision|verdict|result|output|task|board|handoff)\b/i.test(value);
-  const optimizeAppOps =
-    /\boptimi[sz]e\b/i.test(value) &&
-    /\b(?:workflows?|agents?|boards?|tasks?|org(?:anization)?s?)\b/i.test(value);
-  return appSurface && writeOrSetup && (peopleDirectedHandoff || optimizeAppOps || /\b(?:org(?:anization)?|hierarchy|goals?|teams?|crews?)\b/i.test(value));
-}
 
 function hasAuthoritativeTypedMutationIntent(raw: string): boolean {
   const value = String(raw || "").trim();
@@ -280,9 +257,6 @@ function clearStaleImageFallbacks() {
 // Per-session lock: prevents concurrent workflow execution for the same chat session.
 // Maps sessionId → true when a response is in-flight.
 const sessionProcessing = new Map<string, boolean>();
-const turnStreamBuffers = new Map<string, { content: string; timer: ReturnType<typeof setTimeout> | null }>();
-const STREAM_FLUSH_INTERVAL_MS = 350;
-const STREAM_FLUSH_CHARS = 1600;
 
 function isEmptyWorkspaceFallback(response: string): boolean {
   return /^\s*I['’]m here and ready to help with your workspace\. What would you like to do\?\s*$/i.test(response);
@@ -383,26 +357,21 @@ function buildRootWorkspaceExplanationResponse(evidence: RepoInspectionEvidence)
   return lines.join("\n");
 }
 
+/**
+ * WebChat presentation turns standalone bold lines into headings. When the user listed the sections
+ * they want, an answer that wrote some of them as bold lines and others as bold lead-ins would come
+ * out half headings, half bold, so the requested sections are normalized again on the presented text.
+ */
+function presentWithRequestedSections(response: string, message: string): string {
+  const presented = presentChannelResponse("webchat", response);
+  return normalizeRequestedSectionHeadings(presented, extractRequestedAnswerSections(message)).answer;
+}
+
 function applyQualityGates(response: string, message: string): string {
   response = sanitizeFinalAnswer(response).answer || response;
   response = applyRequestedOutputShape(response, message);
   response = enforceExplicitFormat(response, extractExplicitFormatConstraint(message)).answer;
-  const explicitlyReadOnlyPlan =
-    /\b(?:do\s+not|don't)\s+(?:create|save|schedule|run|execute|send|change|update|modify|delete)\b/i.test(message) ||
-    /\b(?:plan|design|describe)\s+(?:only|it)\b/i.test(message) ||
-    /\bwithout\s+(?:creating|saving|scheduling|running|executing|sending|changing|updating|modifying|deleting)\b/i.test(message);
-  const acknowledgesNoMutation =
-    /\b(?:not\s+creating|not\s+created|not\s+saving|not\s+saved|not\s+scheduling|not\s+scheduled|not\s+running|not\s+executed|not\s+changing|not\s+modified|nothing\s+(?:was|has been)\s+(?:created|saved|scheduled|run|executed|changed|modified)|i\s+(?:have\s+)?not\s+(?:created|saved|scheduled|run|executed|changed|modified))\b/i.test(response);
-  if (explicitlyReadOnlyPlan && !acknowledgesNoMutation) {
-    const firstLine = response.split(/\n+/).find((line) => line.trim().length > 0)?.trim() ?? "";
-    const startsWithVerdict =
-      /\b(?:recommendation|release-ready|not release-ready|implemented|configured|missing|use|yes|no)\b/i.test(firstLine) &&
-      !/^(?:#{1,6}\s|\|)/.test(firstLine);
-    const readOnlyNote = "Read-only boundary: I have not created, saved, scheduled, run, or changed anything.";
-    response = startsWithVerdict
-      ? `${response.trim()}\n\n${readOnlyNote}`
-      : `${readOnlyNote}\n\n${response}`;
-  }
+  response = appendReadOnlyBoundaryNote(response, message);
   const pureWorkspaceList = /^\s*(?:please\s+)?(?:list|show(?: me)?|display|print|what(?:'s| is| are)?)\b[\s\S]{0,80}\b(?:files?|folders?|director(?:y|ies)|workspace\s+contents?|workspace\s+structure|repo\s+structure|project\s+structure)\s*\??\s*$/i.test(message);
   if (/no active workflow matched/i.test(response) && pureWorkspaceList) {
     return "I found these files in the workspace. You can browse them at /files or ask me to read specific files.";
@@ -494,43 +463,6 @@ function buildWorkflowDesignContractFallbackResponse(message: string): string {
   ].join("\n\n");
 }
 
-function buildWorkflowDesignEvidenceDraft(message: string): string {
-  const catalog = buildWorkflowNodeCatalogResult("all");
-  return [
-    "# Read-only workflow design context",
-    `User request: ${String(message || "").trim().slice(0, 800)}`,
-    "Nothing has been created, saved, scheduled, sent, or executed.",
-    "Use only the exact node types and config fields below. Select the smallest topology that satisfies the request, explain each edge and data mapping, identify persistent side effects separately from external reads, and include failure handling and focused tests.",
-    "Runtime constraints: parallel-agents runs configured LLM workers concurrently up to maxParallel. Its workers cannot contain rss-read, http-request, run-code, error-handler, or other workflow subnodes. Never place workflow nodes inside a parallel-agents worker. For several known feeds/URLs, draw separate rss-read/http-request graph branches directly and join them with merge. Ordinary ready graph nodes currently execute serially, so those branches add structure but do not reduce wall-clock time.",
-    "Use merge with mergeMode=wait-all and outputShape=array (or by-node-id/by-label when downstream needs identity) to join all upstream branches. Do not set requiredSources with wait-all; requiredSources is only valid with mergeMode=wait-required. outputShape must be one of merged-object, by-node-id, by-label, or array, never a JSON object/schema. Use aggregate to collect loop/items, not to synchronize unrelated branches.",
-    "merge with outputShape=array outputs {items: [branchOutputA, branchOutputB, ...]}; it does not flatten nested RSS item arrays. A downstream run-code node must explicitly flatten branchOutput.items and retain source identity.",
-    "Immediate-upstream data is passed directly. A run-code immediately after merge reads input.items (not input.result.items). A run-code immediately after loop reads input.collected/input.itemCount/input.failureCount (not input.loopOutput or loop.output). Only an upstream run-code wraps its assigned value under input.result.",
-    "Use rss-read fields url, limit, sinceHours, and timeoutMs. Never use maxItems. Use loop fields sourcePath/maxIterations/concurrency/onItemError and its body/output handles.",
-    "rss-read outputs items with title, link, publishedAt, summary, and id. Do not rename those runtime fields to description, pubDate, or guid without an explicit run-code normalization step.",
-    "A loop body starts from the loop body handle and is executed for each item. Do not draw an edge from the body back to the loop. Connect the loop output handle to nodes that should run once after all items finish. Keep summary/delivery nodes outside the body subgraph.",
-    "Persistent deduplication requires an explicit memory-recall node before run-code; run-code cannot query memory implicitly. memory-recall outputs memories, count, and memoriesText, not results. Use memory-recall mode search or gpt and memoryAccess workflow or agent. Use memory-store extractMode manual, type fact/preference/note, memoryAccess workflow/agent, and reviewBeforeSaving off/on. Never invent exact, dedup, readWrite, false, or true as values for those enum fields.",
-    "For batch deduplication, use: source read -> run-code normalize -> memory-recall with a stable prefix query -> second run-code that compares normalized IDs with memories/memoriesText and outputs newItems -> loop over only newItems. Do not query memory with an interpolated array, compare only recall/item counts, or send unfiltered source items into the loop.",
-    "The recall query and stored content must share the same durable prefix across days, for example query processed-cve: and store processed-cve:<CVE_ID>. For a request about each new CVE, deduplicate on the CVE ID alone; do not include publishedAt in the identity key because reposts/updates must not create duplicate tasks. Never scope the recall query to today's date. Retention is a separate cleanup policy, not a change to the lookup prefix.",
-    "run-code returns only {result, error}; it does not automatically preserve upstream input. In a normalize -> memory-recall -> dedupe chain, the dedupe code reads normalized data from input.result and recalled text from input.memoriesText, then assigns result={newItems: ...}. Downstream templates/context paths use run.result.newItems or {{run.result.<field>}}.",
-    "if-else.condition is a safe expression over upstream fields. Do not put JavaScript or comparisons inside {{...}} template placeholders. A loop over an empty newItems array already handles the no-new-items case, so avoid an unnecessary pre-loop if-else.",
-    "loop.sourcePath is a runtime context path without a $. prefix, for example run.result.newItems for the latest run-code result. onItemError must be stop, skip, or collect; continue is invalid.",
-    "Inside a loop body, templates must reference the current item as {{loop.item.<field>}} (plus {{loop.index}}/{{loop.total}} when needed). Never use {{item.<field>}}, which is not a runtime context alias.",
-    "If the design promises persistent deduplication, show memory-store in the actual topology and data-flow edges; never leave it as an unshown note. Place it after a verified successful downstream action so a failed delivery/task creation is not marked processed.",
-    "loop already outputs itemCount, successCount, failureCount, collected, and errors. Connect its output handle directly to the summary node unless an additional real transformation is needed; do not add aggregate merely to wrap the loop output.",
-    "The topology must include every node needed for the claimed behavior. Do not omit nodes or edges for brevity.",
-    "Preserve the user's exact source count and cardinality. If the request says one RSS feed, design one feed; if it says three status pages, design exactly three source branches. Do not add illustrative extra sources to the primary topology.",
-    "Board priority values are low, medium, high, and urgent; never use critical as a board priority. Board status values are inbox, in_progress, review, done, and blocked; never use open.",
-    "Retries are per-node runtime fields. Read-only RSS/HTTP nodes enter the retry path when they throw or return an error payload. error-handler only routes an incoming error payload; its config does not retry the upstream node. Send handlers can return sent=false/error without throwing, and ambiguous external sends must not be blindly retried. Gate their output with if-else condition sent == true. On the true branch persist processed IDs; on the false branch do not persist them and surface the failure. Do not claim atomic memory writes unless a source proves them.",
-    "For a batch digest, format/assemble all new items, send the digest, verify sent == true, and only then memory-store the processed ID batch using a stable prefix. Do not memory-store each incident before the terminal digest delivery succeeds.",
-    "The loop/body and summary data must carry IDs through delivery: have each formatted loop result include both id and text; have the summary run-code return result={subject,digestBody,processedIds,processedContent}, where processedContent is the already-prefixed newline string for memory. Configure send-email from {{run.result.subject}}/{{run.result.digestBody}}; after the sent == true gate, configure memory-store manualContent={{run.result.processedContent}}. The send node does not preserve those fields, but it does not overwrite the run context.",
-    "Template placeholders resolve paths only. Never put JavaScript such as .map()/.join() inside {{...}}. Compute transformed strings in run-code and expose a simple run.result field.",
-    "Do not use an undefined {{date}} template. Build any dated subject inside the summary run-code (Date is available in the sandbox) and expose it as run.result.subject, or omit the date.",
-    "RSS reads and HTTP GET are external reads, not mutations. Board create/update, memory-store, send-* delivery, write-file, and remote-write HTTP methods are persistent side effects. run-code is sandboxed local computation; do not label it an external mutation by itself.",
-    "A design-only answer must not claim anything was saved, activated, scheduled, sent, or executed. Treat save/activate and first execution as later operator boundaries; do not invent a rule that scheduled runs bypass confirmation.",
-    catalog,
-  ].join("\n\n");
-}
-
 function asksForDeterministicDepthEnrichment(message: string): boolean {
   return /\b(?:detailed|thorough|comprehensive|in-depth|deep\s+dive|deeply|more\s+depth|richer|full\s+breakdown|decision-ready|not\s+shallow|avoid\s+shallow|as\s+good\s+as|better\s+than)\b/i.test(
     message,
@@ -571,6 +503,16 @@ async function enrichDeterministicDraftForDepth(params: {
   skipForBrief?: boolean;
   /** Listings/status reads: only enrich when the user explicitly asks for depth. */
   requireExplicitDepth?: boolean;
+  /**
+   * What `draft` is. `answer` (default): a user-facing draft the model expands. `evidence_context`:
+   * instructions or a catalogue handed to the model as reference only; it is never shown, never
+   * length-compared, and the model writes the answer from scratch.
+   */
+  draftRole?: DraftRole;
+  /** `evidence_context` only: the part of the draft that must never appear in the answer. */
+  leakContext?: string;
+  /** `evidence_context` only: shape acceptance for the generated answer. */
+  acceptShape?: (answer: string) => AnswerAcceptance;
   provider: ReturnType<typeof getModelConfig>["provider"];
   modelId: string;
   apiKey: string;
@@ -594,6 +536,27 @@ async function enrichDeterministicDraftForDepth(params: {
   const depthTier: DepthTier = explicitDepth
     ? (classified === "normal" ? "thorough" : classified)
     : "normal";
+  if (params.draftRole === "evidence_context") {
+    const synthesized = await synthesizeAnswerFromEvidenceContext({
+      userMessage: params.userMessage,
+      context: params.draft,
+      leakContext: params.leakContext,
+      requiredSections: params.requiredSections ?? [],
+      depthTier,
+      provider: params.provider,
+      modelId: params.modelId,
+      apiKey: params.apiKey,
+      baseUrl: params.baseUrl,
+      finalize: (raw) => {
+        const sanitizedRaw = sanitizeFinalAnswer(raw);
+        const polished = applyQualityGates(sanitizedRaw.answer.trim(), params.userMessage);
+        return sanitizedRaw.leaked || hasLeakedToolMarkup(polished) ? null : polished;
+      },
+      checkShape: params.acceptShape,
+    });
+    // The context is never an answer: on any failure the caller shows its own fallback text.
+    return { answer: synthesized.answer, diagnostics: synthesized.diagnostics };
+  }
   const enrichment = await enrichDeepSynthesisAnswer({
     userMessage: params.userMessage,
     safeAnswer: params.draft,
@@ -858,39 +821,6 @@ function parseStoredJson(value: string | null): unknown {
     return JSON.parse(value);
   } catch {
     return null;
-  }
-}
-
-function flushTurnStream(clientTurnId: string) {
-  const entry = turnStreamBuffers.get(clientTurnId);
-  if (!entry) return;
-  if (entry.timer) clearTimeout(entry.timer);
-  turnStreamBuffers.delete(clientTurnId);
-  if (!entry.content) return;
-  try {
-    getSqlite()
-      .prepare(
-        `UPDATE channel_session_turns
-         SET stream_content = COALESCE(stream_content, '') || ?, updated_at = ?
-         WHERE client_turn_id = ?`,
-      )
-      .run(entry.content, new Date().toISOString(), clientTurnId);
-  } catch {
-    // Streaming persistence is best effort; the final turn response is still authoritative.
-  }
-}
-
-function appendTurnStream(clientTurnId: string, token: string) {
-  if (!token) return;
-  const entry = turnStreamBuffers.get(clientTurnId) ?? { content: "", timer: null };
-  entry.content += token;
-  turnStreamBuffers.set(clientTurnId, entry);
-  if (entry.content.length >= STREAM_FLUSH_CHARS) {
-    flushTurnStream(clientTurnId);
-    return;
-  }
-  if (!entry.timer) {
-    entry.timer = setTimeout(() => flushTurnStream(clientTurnId), STREAM_FLUSH_INTERVAL_MS);
   }
 }
 
@@ -1352,6 +1282,14 @@ export async function POST(request: NextRequest) {
         ? body.routingMessage.trim().slice(0, 64_000)
         : displayMessage;
       const clientTurnId = String(body.clientTurnId || "").trim() || `${sessionId}:${Date.now()}`;
+      // Stop fires the controller the turn worker registered for this turn. Put it in force for
+      // every model request in the turn, whichever lane answers. (Not request.signal: it can
+      // fire when the response finishes, which would cut off work the turn started.) The signal
+      // is kept here because the worker unregisters the turn as soon as its own request is
+      // aborted, so a later registry lookup can no longer tell that the turn was stopped.
+      const turnStopSignal = getTurnStopSignal(clientTurnId);
+      enterTurnSignal(turnStopSignal);
+      const turnWasStopped = () => Boolean(turnStopSignal?.aborted) || Boolean(clientTurnId && isTurnStopped(clientTurnId));
       const teammateAgentIdForTurn = getTeammateAgentForSession(String(sessionId));
       const incomingSessionAgentId = body.sessionSettings && typeof body.sessionSettings === "object" && body.sessionSettings.agentId !== undefined
         ? String(body.sessionSettings.agentId || "").trim() || null
@@ -1622,6 +1560,7 @@ export async function POST(request: NextRequest) {
           },
         });
         if (btw) {
+          if (turnWasStopped()) return respondCancelledTurn();
           const btwMetadata = addPerformanceReceipt({ routeSource: "btw", ephemeral: true });
           flushTurnStream(clientTurnId);
           db.prepare(
@@ -1681,6 +1620,9 @@ export async function POST(request: NextRequest) {
             routingDecisionOverride?: ReturnType<typeof arbitrateRouting>;
           },
         ) {
+          // A stopped turn is not answered, whatever this lane produced after Stop (for
+          // example a fallback after its model request was cut off).
+          if (turnWasStopped()) return respondCancelledTurn();
           // Early deterministic lanes can run before the normal routing decision
           // exists. Their caller supplies the equivalent decision explicitly.
           const effectiveRoutingDecision = opts?.routingDecisionOverride ?? routingDecision;
@@ -1734,6 +1676,24 @@ export async function POST(request: NextRequest) {
           });
         }
 
+        /** The turn was stopped: record it as cancelled and answer nothing. */
+        function respondCancelledTurn() {
+          broadcastEvent("webchat:status", {
+            clientTurnId,
+            sessionId,
+            phase: "cancelled",
+            label: "Request was cancelled",
+            createdAt: new Date().toISOString(),
+          });
+          flushTurnStream(clientTurnId);
+          db.prepare(
+            `UPDATE channel_session_turns
+             SET status = 'cancelled', worker_id = NULL, lease_expires_at = NULL, updated_at = ?, completed_at = ?
+             WHERE client_turn_id = ?`,
+          ).run(new Date().toISOString(), new Date().toISOString(), clientTurnId);
+          return NextResponse.json({ success: true, data: { cancelled: true } });
+        }
+
         function forwardWebChatAssistantEvent(event: string, data: unknown, opts?: { bufferTokens?: string[] }) {
           if (event === "stream:token") {
             const token = typeof (data as { token?: unknown })?.token === "string"
@@ -1746,6 +1706,15 @@ export async function POST(request: NextRequest) {
             }
             appendTurnStream(clientTurnId, token);
             broadcastEvent("webchat:stream", { sessionId, clientTurnId, ...(data as object) });
+            return;
+          }
+          if (event === "stream:reset") {
+            if (opts?.bufferTokens) {
+              opts.bufferTokens.length = 0;
+              return;
+            }
+            resetTurnStream(clientTurnId);
+            broadcastEvent("webchat:stream", { sessionId, clientTurnId, reset: true });
             return;
           }
           if (event === "stream:status" || event === "webchat:status") {
@@ -1992,9 +1961,33 @@ export async function POST(request: NextRequest) {
           }
         }
 
+        // A turn that will be answered on the fast composition path (below) is decided by the broad
+        // task classification alone; nothing on the way there reads the LLM turn plan, because the
+        // only earlier consumer is the app-action lane and that lane does not apply. Skip the
+        // planner call for those turns instead of paying its latency for an unused plan.
+        //
+        // The agentic runtime reads neither the turn plan nor the routing decision either: they only
+        // feed the app-action lane and the older lanes that run after an empty agentic answer. The
+        // agentic decision is deterministic, so it is made first and the planner is skipped when the
+        // agentic runtime will answer a turn that is not an app mutation.
+        const agenticPolicy = decideAgenticRouting(rawMessage, {
+          protectedBuiltin: isProtectedBuiltin,
+          explicitSlashCommand: false,
+          intentKind: intent.kind,
+        });
+        const plannerSkipReason = decideTurnPlannerSkip({
+          rawMessage,
+          fastComposition: isFastCompositionTask(broadTask),
+          agenticRequired: agenticPolicy.agenticRequired,
+        });
+        const certainFastComposition = plannerSkipReason === "fast_composition";
+        const agenticRuntimeWillAnswer = plannerSkipReason === "agentic_runtime";
+        if (plannerSkipReason) turnPlannerDiagnostics = { mode: "contract", skipped: plannerSkipReason };
         if (
           !isProtectedBuiltin &&
           !fastMemoryCandidate &&
+          !certainFastComposition &&
+          !agenticRuntimeWillAnswer &&
           !isExactAppReadBuiltin(rawMessage) &&
           shouldUseLlmTurnPlanner(rawMessage)
         ) {
@@ -2639,30 +2632,23 @@ export async function POST(request: NextRequest) {
           intent.readOnly &&
           !isCrossSurfaceAppMutationRequest(rawMessage)
         ) {
-          const workflowDesignDraft = presentChannelResponse(
-            "webchat",
-            applyQualityGates(buildWorkflowDesignEvidenceDraft(rawMessage), rawMessage),
-          );
+          // The design context is instructions plus a node catalogue. It goes to the model as reference
+          // material and is never treated as a draft answer or shown to the user.
+          const workflowDesignContext = buildWorkflowDesignContext(rawMessage);
           const routeSource = "broad-task:app_workflow_design:contract";
           const sessionModel = getModelConfig({ agentId, sessionId: String(sessionId) });
           const enriched = await enrichDeterministicDraftForDepth({
             userMessage: rawMessage,
-            draft: workflowDesignDraft,
+            draft: workflowDesignContext.text,
+            draftRole: "evidence_context",
+            leakContext: workflowDesignContext.instructions,
+            acceptShape: (candidate) => {
+              const contract = evaluateBroadAnswerContract({ answer: candidate, userMessage: rawMessage, decision: broadTask });
+              return { ok: contract.ok, issues: contract.issues };
+            },
             routeSource,
             skipForBrief: false,
-            requiredSections: [
-              "Trigger",
-              "Topology",
-              "Nodes",
-              "Data Flow",
-              "Scoring And Dedupe Logic",
-              "Error Handling",
-              "Risks",
-              "Tests",
-              "Rollout And Observability",
-              "Confirmation Boundary",
-              "Acceptance Criteria",
-            ],
+            requiredSections: WORKFLOW_DESIGN_REQUIRED_SECTIONS,
             provider: sessionModel.provider,
             modelId: sessionModel.modelId,
             apiKey: sessionModel.apiKey,
@@ -2678,7 +2664,7 @@ export async function POST(request: NextRequest) {
             broadTaskDecision: broadTask,
             broadTaskLabel: taskKindToLabel(broadTask.kind),
             responseMode: "deterministic",
-            deterministicPreflight: { routeSource, answerChars: workflowDesignDraft.length },
+            deterministicPreflight: { routeSource, contextChars: workflowDesignContext.text.length },
             enrichment: enriched.diagnostics,
           });
         }
@@ -2798,23 +2784,25 @@ export async function POST(request: NextRequest) {
             source: "none" as "none",
           };
           const compFormatConstraint = extractExplicitFormatConstraint(rawMessage);
-          const compFormatRule = compFormatConstraint
-            ? [
-                `HARD FORMAT CONTRACT: the user asked for ${compFormatConstraint}.`,
-                "Output exactly that and nothing else: no extra sentences, headers, sections, evidence blocks, or preambles.",
-                "Every requested line or bullet must be complete and standalone. Do not wrap one sentence across multiple lines or repeat partial fragments.",
-                "",
-              ].join("\n")
-            : "";
+          const compFormatRule = buildCompositionFormatRule(rawMessage);
+          // Selection, diagnosis and count answers are worked out from the given content; their one
+          // answer call gets light reasoning. The composition path never attaches tools: routing
+          // already decided this turn needs none, and the recent conversation is in the prompt.
+          const compAnalyticalKind = classifyAnalyticalAnswer(rawMessage);
           const compResult = await resolveChannelResponseWithFallback({
             routed: daDummyRouted,
             rawMessage: `${compFormatRule}${buildSkillPackPrompt(broadTask.kind)}\n\nUser request: ${rawMessage}`,
+            // Classify request shape on the user's own words, not on the skill pack and format rule above.
+            userMessage: rawMessage,
             sessionId: String(sessionId),
             agentId,
             includeRecentHistory: true,
             readOnly: true,
             intentKind: "direct-answer",
             forceTools: false,
+            disableTools: true,
+            precisionReasoning: analyticalKindUsesReasoning(compAnalyticalKind),
+            answerInstruction: analyticalAnswerInstruction(compAnalyticalKind),
             onEmit: (event, data) => {
               if (event === "stream:token") {
                 const token = typeof (data as { token?: unknown })?.token === "string"
@@ -2842,11 +2830,13 @@ export async function POST(request: NextRequest) {
             const repairResult = await resolveChannelResponseWithFallback({
               routed: daDummyRouted,
               rawMessage: `${compContract.repairInstruction}\n\nDraft answer:\n${compResponse.slice(0, 4000)}`,
+              userMessage: rawMessage,
               sessionId: String(sessionId),
               agentId,
               readOnly: true,
               intentKind: "direct-answer",
               forceTools: false,
+              disableTools: true,
             });
             const repaired = repairResult.responseText?.trim();
             const sanitizedRepaired = repaired
@@ -2867,6 +2857,38 @@ export async function POST(request: NextRequest) {
             compResponse = enforceExplicitFormat(compResponse, compFormatConstraint).answer;
             compContract = evaluateBroadAnswerContract({ answer: compResponse, userMessage: rawMessage, decision: broadTask });
           }
+          compResponse = normalizeRequestedSectionHeadings(compResponse, extractRequestedAnswerSections(rawMessage)).answer;
+          // A diagnosis is worked out from the evidence the user gave; it may not add figures of its own.
+          let figureGrounding: { flagged: string[]; repaired: boolean } | null = null;
+          if (compAnalyticalKind === "diagnosis" && !isEmptyWorkspaceFallback(compResponse)) {
+            const evidenceText = [
+              ...loadRecentWebChatContext({ sessionId: String(sessionId), limitMessages: 12, maxChars: 8000, currentMessage: rawMessage })
+                .filter((message) => message.role === "user")
+                .map((message) => message.content),
+              rawMessage,
+            ].join("\n");
+            const grounded = await groundProvidedFigures({
+              answer: compResponse,
+              evidence: evidenceText,
+              rewrite: async ({ systemPrompt, userMessage }) => {
+                const groundingModel = getModelConfig({ agentId, sessionId: String(sessionId) });
+                const { callModel } = await import("@/lib/agents/multi-provider");
+                const rewritten = await callModel({
+                  provider: groundingModel.provider,
+                  modelId: groundingModel.modelId,
+                  apiKey: groundingModel.apiKey,
+                  baseUrl: groundingModel.baseUrl ?? undefined,
+                  systemPrompt,
+                  userMessage,
+                  maxTokens: 900,
+                  temperature: 0,
+                });
+                return rewritten.response || "";
+              },
+            });
+            compResponse = grounded.answer;
+            if (grounded.flagged.length > 0) figureGrounding = { flagged: grounded.flagged, repaired: grounded.repaired };
+          }
           if (isEmptyWorkspaceFallback(compResponse)) {
             compResponse = presentChannelResponse("webchat", applyQualityGates(compResponse, rawMessage));
           }
@@ -2875,13 +2897,22 @@ export async function POST(request: NextRequest) {
             compResponse = buildMarkupFallbackResponse(rawMessage);
           }
           return respondDeterministic(
-            presentChannelResponse("webchat", applyQualityGates(compResponse, rawMessage)),
+            presentWithRequestedSections(applyQualityGates(compResponse, rawMessage), rawMessage),
             {
               routeSource: `broad-task:${broadTask.kind}`,
               intent,
               selectedContext,
               broadTaskDecision: broadTask,
               broadAnswerContract: { ok: compContract.ok, issues: compContract.issues },
+              ...(figureGrounding ? { figureGrounding } : {}),
+              ...(compAnalyticalKind
+                ? {
+                    analyticalAnswer: {
+                      kind: compAnalyticalKind,
+                      precisionReasoning: compResult.fallbackDiagnostics?.precisionReasoning === true,
+                    },
+                  }
+                : {}),
             },
           );
         }
@@ -2893,19 +2924,19 @@ export async function POST(request: NextRequest) {
         // For non-trivial tasks, route through the agentic tool loop instead
         // of deterministic lanes. This is the "agent first" principle.
         {
-          const { decideAgenticRouting } = await import("@/lib/channels/agentic-routing-policy");
-          const agenticPolicy = decideAgenticRouting(rawMessage, {
-            protectedBuiltin: isProtectedBuiltin,
-            explicitSlashCommand: false,
-            intentKind: intent.kind,
-          });
-
           if (agenticPolicy.agenticRequired) {
             const { runAgenticTurn } = await import("@/lib/channels/agentic-turn-runner");
+            const { runWithTurnUsageMeter } = await import("@/lib/agents/turn-usage-meter");
             const agenticModel = getModelConfig({ agentId, sessionId: String(sessionId) });
             let agenticStreamStarted = false;
+            // Stop (and the worker's timeout) fire the controller registered for this turn.
+            const agenticSignal = turnStopSignal;
+            const turnStopped = turnWasStopped;
 
-            const agenticResult = await runAgenticTurn({
+            let metered: Awaited<ReturnType<typeof runWithTurnUsageMeter<Awaited<ReturnType<typeof runAgenticTurn>>>>>;
+            try {
+              metered = await runWithTurnUsageMeter(() => runAgenticTurn({
+              signal: agenticSignal,
               message: routedMessage,
               sessionId: String(sessionId),
               agentId,
@@ -2943,7 +2974,15 @@ export async function POST(request: NextRequest) {
                   resultPreview: output.slice(0, 200),
                 });
               },
-            });
+            }), { signal: agenticSignal });
+            } catch (agenticError) {
+              if (turnStopped()) return respondCancelledTurn();
+              throw agenticError;
+            }
+            // A stopped turn ends here, whatever the runtime returned: no fallback lanes run.
+            if (turnStopped()) return respondCancelledTurn();
+            const agenticResult = metered.result;
+            const turnUsage = metered.usage;
 
             if (agenticResult.answer && agenticResult.answer.length > 50) {
               const sanitized = sanitizeFinalAnswer(agenticResult.answer);
@@ -2952,7 +2991,8 @@ export async function POST(request: NextRequest) {
               // Require real tool evidence behind browser/computer-use claims:
               // if the answer says it navigated the browser or controlled the
               // desktop but no matching tool ran this turn, neutralize the claim.
-              const evidenceVerified = verifyToolEvidenceClaims(finalAnswer, agenticResult.toolsUsed ?? []);
+              const { TOOL_CATALOG: registeredTools } = await import("@/lib/engine/tools/catalog");
+              const evidenceVerified = verifyToolEvidenceClaims(finalAnswer, agenticResult.toolsUsed ?? [], Object.keys(registeredTools));
               if (evidenceVerified.changed && evidenceVerified.answer.trim().length > 50) {
                 finalAnswer = evidenceVerified.answer;
               }
@@ -2998,7 +3038,7 @@ export async function POST(request: NextRequest) {
                 }
               }
 
-              const presented = presentChannelResponse("webchat", applyQualityGates(finalAnswer, rawMessage));
+              const presented = presentWithRequestedSections(applyQualityGates(finalAnswer, rawMessage), rawMessage);
               if (!agenticStreamStarted) {
                 noteFirstToken(presented);
                 appendTurnStream(clientTurnId, presented);
@@ -3025,6 +3065,15 @@ export async function POST(request: NextRequest) {
                   sanitizerRepair,
                   toolsUsed: agenticResult.toolsUsed,
                   tokensUsed: agenticResult.tokensUsed,
+                  // Every model request in the turn, not only the tool loop's.
+                  turnUsage: {
+                    modelCalls: turnUsage.modelCalls,
+                    tokensIn: turnUsage.tokensIn,
+                    tokensOut: turnUsage.tokensOut,
+                    cachedTokens: turnUsage.cachedTokens,
+                    byLabel: turnUsage.byLabel,
+                  },
+                  cachedTokens: turnUsage.cachedTokens,
                 },
               );
             }
@@ -3420,6 +3469,7 @@ export async function POST(request: NextRequest) {
                   "",
                   buildDisp8chSystemMap(),
                 ].join("\n"),
+                userMessage: rawMessage,
                 sessionId: String(sessionId),
                 agentId,
                 readOnly: true,
@@ -3493,6 +3543,7 @@ export async function POST(request: NextRequest) {
           const codeResult = await resolveChannelResponseWithFallback({
             routed: { response: NO_WORKFLOW_FALLBACK_TEXT, workflowId: null, workflowName: null, source: "none" as const },
             rawMessage: `${codeSystem}\n\nUser request: ${rawMessage}`,
+            userMessage: rawMessage,
             sessionId: String(sessionId),
             agentId,
             readOnly: true,
@@ -3566,6 +3617,7 @@ export async function POST(request: NextRequest) {
               const repairResult = await resolveChannelResponseWithFallback({
                 routed: { response: NO_WORKFLOW_FALLBACK_TEXT, workflowId: null, workflowName: null, source: "none" as const },
                 rawMessage: `${rawMessage}\n\n${toolHeavyContract.repairInstruction}\n\nDraft answer:\n${toolHeavyResponse.slice(0, 6000)}`,
+                userMessage: rawMessage,
                 sessionId: String(sessionId),
                 agentId,
                 readOnly: true,
@@ -4263,6 +4315,7 @@ export async function POST(request: NextRequest) {
             const repair = await resolveChannelResponseWithFallback({
               routed: { response: NO_WORKFLOW_FALLBACK_TEXT, workflowId: null, workflowName: null, source: "none" as const },
               rawMessage: `${rawMessage}\n\n${repairInstruction}\n\nDraft answer:\n${broadResponse.slice(0, 6000)}`,
+              userMessage: rawMessage,
               sessionId: String(sessionId),
               agentId,
               readOnly: true,
@@ -4780,6 +4833,8 @@ export async function POST(request: NextRequest) {
           if (daResolved.fallbackAssistant) daMetadata.fallbackAssistant = daResolved.fallbackAssistant;
           if (daResolved.fallbackDiagnostics) daMetadata.fallbackDiagnostics = daResolved.fallbackDiagnostics;
           if (daResolved.sessionSnapshot) daMetadata.sessionSnapshot = daResolved.sessionSnapshot;
+          // Stopped while this lane was answering: end the turn as cancelled, do not save a reply.
+          if (turnWasStopped()) return respondCancelledTurn();
           addPerformanceReceipt(daMetadata);
           const daLearning = await captureTurnLearning(displayMessage, daResponseText, daResolved.routeSource);
           if (daLearning) daMetadata.learningFeedback = daLearning;
@@ -5046,22 +5101,8 @@ export async function POST(request: NextRequest) {
           log.warn("Learning capture failed", { error: String(learningError) });
         }
 
-        const { isTurnAborted: checkAborted } = await import("@/lib/channels/turn-abort-registry");
-        if (clientTurnId && checkAborted(clientTurnId)) {
-          broadcastEvent("webchat:status", {
-            clientTurnId,
-            sessionId,
-            phase: "cancelled",
-            label: "Request was cancelled",
-            createdAt: new Date().toISOString(),
-          });
-          flushTurnStream(clientTurnId);
-          db.prepare(
-            `UPDATE channel_session_turns
-             SET status = 'cancelled', worker_id = NULL, lease_expires_at = NULL, updated_at = ?, completed_at = ?
-             WHERE client_turn_id = ?`,
-          ).run(new Date().toISOString(), new Date().toISOString(), clientTurnId);
-          return NextResponse.json({ success: true, data: { cancelled: true } });
+        if (turnWasStopped()) {
+          return respondCancelledTurn();
         }
 
         flushTurnStream(clientTurnId);
@@ -5285,19 +5326,21 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: true, data: { denied: deniedPairing, overview: getChannelAccessOverview() } });
     }
 
+    // Channel credentials from Settings go to the encrypted store once the connection works, and
+    // never into process.env (see channel-credentials.ts).
     if (body.action === "connect-telegram") {
       const { token } = body;
       if (!token) return NextResponse.json({ success: false, error: "Token required" }, { status: 400 });
-      upsertSecret({ name: "TELEGRAM_BOT_TOKEN", value: String(token), source: "settings:channels" });
-      process.env.TELEGRAM_BOT_TOKEN = String(token);
       bindTelegramHandler();
-      const result = await startTelegram(token);
-      return NextResponse.json({ success: true, data: result });
+      const result = await startTelegram(String(token));
+      const stored = saveChannelCredentials("telegram", { TELEGRAM_BOT_TOKEN: String(token) });
+      return NextResponse.json({ success: true, data: result, credentialsSaved: stored.saved });
     }
 
     if (body.action === "disconnect-telegram") {
       await stopTelegram();
-      deleteSecret("TELEGRAM_BOT_TOKEN");
+      forgetChannelCredentials("telegram");
+      // An .env.local token would otherwise still read as configured for the rest of this process.
       delete process.env.TELEGRAM_BOT_TOKEN;
       return NextResponse.json({ success: true, data: { disconnected: true } });
     }
@@ -5306,12 +5349,14 @@ export async function POST(request: NextRequest) {
       const { token } = body;
       if (!token) return NextResponse.json({ success: false, error: "Token required" }, { status: 400 });
       bindDiscordHandler();
-      const result = await startDiscord(token);
-      return NextResponse.json({ success: true, data: result });
+      const result = await startDiscord(String(token));
+      const stored = saveChannelCredentials("discord", { DISCORD_BOT_TOKEN: String(token) });
+      return NextResponse.json({ success: true, data: result, credentialsSaved: stored.saved });
     }
 
     if (body.action === "disconnect-discord") {
       await stopDiscord();
+      forgetChannelCredentials("discord");
       return NextResponse.json({ success: true, data: { disconnected: true } });
     }
 
@@ -5339,12 +5384,14 @@ export async function POST(request: NextRequest) {
       const { botToken, appToken } = body;
       if (!botToken || !appToken) return NextResponse.json({ success: false, error: "botToken and appToken required" }, { status: 400 });
       bindSlackHandler();
-      const result = await startSlack(botToken, appToken);
-      return NextResponse.json({ success: true, data: result });
+      const result = await startSlack(String(botToken), String(appToken));
+      const stored = saveChannelCredentials("slack", { SLACK_BOT_TOKEN: String(botToken), SLACK_APP_TOKEN: String(appToken) });
+      return NextResponse.json({ success: true, data: result, credentialsSaved: stored.saved });
     }
 
     if (body.action === "disconnect-slack") {
       await stopSlack();
+      forgetChannelCredentials("slack");
       return NextResponse.json({ success: true, data: { disconnected: true } });
     }
 
@@ -5352,21 +5399,24 @@ export async function POST(request: NextRequest) {
       const { serverUrl, password } = body;
       if (!serverUrl || !password) return NextResponse.json({ success: false, error: "serverUrl and password required" }, { status: 400 });
       bindBlueBubblesHandler();
-      const result = await startBlueBubbles(serverUrl, password);
-      return NextResponse.json({ success: true, data: result });
+      const result = await startBlueBubbles(String(serverUrl), String(password));
+      const stored = saveChannelCredentials("bluebubbles", { BLUEBUBBLES_URL: String(serverUrl), BLUEBUBBLES_PASSWORD: String(password) });
+      return NextResponse.json({ success: true, data: result, credentialsSaved: stored.saved });
     }
 
     if (body.action === "disconnect-bluebubbles") {
       await stopBlueBubbles();
+      forgetChannelCredentials("bluebubbles");
       return NextResponse.json({ success: true, data: { disconnected: true } });
     }
 
     if (body.action === "configure-teams") {
       const { appId, appPassword } = body;
       if (!appId || !appPassword) return NextResponse.json({ success: false, error: "appId and appPassword required" }, { status: 400 });
-      configureTeams(appId, appPassword);
+      configureTeams(String(appId), String(appPassword));
       bindTeamsHandler();
-      return NextResponse.json({ success: true, data: getTeamsStatus() });
+      const stored = saveChannelCredentials("teams", { TEAMS_APP_ID: String(appId), TEAMS_APP_PASSWORD: String(appPassword) });
+      return NextResponse.json({ success: true, data: getTeamsStatus(), credentialsSaved: stored.saved });
     }
 
     if (body.action === "send") {

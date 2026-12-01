@@ -22,6 +22,20 @@ function evidenceLocators(items: EvidenceItem[]): string[] {
   return items.map((item) => item.locator).filter(Boolean);
 }
 
+/** Compares citations by page: no fragment, trailing slash, trailing punctuation, "www." or host case. */
+function normalizeCitationUrl(value: string): string {
+  const trimmed = String(value || "").trim().replace(/[\].,;:*'"`>]+$/, "");
+  try {
+    const parsed = new URL(trimmed);
+    parsed.hash = "";
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    const path = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.protocol}//${host}${parsed.port ? `:${parsed.port}` : ""}${path}${parsed.search}`;
+  } catch {
+    return trimmed.replace(/#.*$/, "").replace(/\/+$/, "");
+  }
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -94,10 +108,17 @@ export function evaluateAnswerQuality(input: {
   }
 
   const locators = evidenceLocators(input.evidence);
-  const fetchedLocators = locators.filter((locator) => /^(?:web_fetch|browser):/i.test(locator));
+  // A fetched page counts as verified whatever its locator style: the evidence ledger records a
+  // fetched page by its bare URL with kind web_fetch, older items as "web_fetch:<url>". Search
+  // results (web_search_hint) never verify a citation.
+  const fetchedLocators = input.evidence
+    .filter((item) => item.kind === "web_fetch" || item.kind === "browser_page" || /^(?:web_fetch|browser):/i.test(item.locator))
+    .map((item) => normalizeCitationUrl(item.locator.replace(/^(?:web_fetch|browser):/i, "")))
+    .filter((locator) => /^https?:\/\//i.test(locator));
   const urls = answer.match(/https?:\/\/[^\s)]+/g) ?? [];
-  for (const url of urls) {
-    const verified = fetchedLocators.some((locator) => locator.includes(url) || url.includes(locator.replace(/^(?:web_fetch|browser):/i, "")));
+  for (const rawUrl of urls) {
+    const url = normalizeCitationUrl(rawUrl);
+    const verified = fetchedLocators.some((locator) => locator === url || url.startsWith(`${locator}/`) || url.startsWith(`${locator}#`) || locator.startsWith(`${url}/`));
     if (!verified) {
       issues.push("unverified_url_citation");
       break;
@@ -115,7 +136,8 @@ export function evaluateAnswerQuality(input: {
   }
 
   if (input.lane === "repo_inspection" && input.mode === "thorough") {
-    const readEvidence = input.evidence.filter((item) => item.kind === "repo_file" && item.title === "read_file");
+    // Ledger items carry the file's own title, so the tool that produced them is read from the entry.
+    const readEvidence = input.evidence.filter((item) => item.kind === "repo_file" && (item.title === "read_file" || item.ledgerEntry?.tool === "read_file"));
     if (hasRepoBehaviorClaims(answer) && readEvidence.length < 2) {
       issues.push("insufficient_repo_reads");
       issues.push("unsupported_behavior_claim");

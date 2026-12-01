@@ -83,15 +83,59 @@ async function checkComputerUse(): Promise<{ implemented: boolean; configured: b
   }
 }
 
+/**
+ * Browser automation is usable when a remote browser is configured, when the existing-Chrome (CDP)
+ * backend has a URL, or — for the default "playwright" backend — when the local Playwright Chromium
+ * binary is installed, since the browser tools launch it on demand without any endpoint or key.
+ */
+async function checkBrowserAutomation(): Promise<{ configured: boolean; source: CapabilitySource; reason: string }> {
+  if (envSet("PLAYWRIGHT_WS_ENDPOINT") || envSet("BROWSERBASE_API_KEY")) {
+    return { configured: true, source: "env", reason: "Browser automation uses the remote browser set by PLAYWRIGHT_WS_ENDPOINT or BROWSERBASE_API_KEY." };
+  }
+  let backend = "playwright";
+  let cdpUrl = "";
+  try {
+    const { getSqlite, initializeDatabase } = await import("@/lib/db");
+    initializeDatabase();
+    const row = getSqlite()
+      .prepare("SELECT browser_backend, browser_cdp_url FROM app_config WHERE id = 'default'")
+      .get() as { browser_backend?: string | null; browser_cdp_url?: string | null } | undefined;
+    backend = String(row?.browser_backend || "playwright").trim().toLowerCase();
+    cdpUrl = String(row?.browser_cdp_url || "").trim();
+  } catch {
+    // No config row yet: the tools fall back to the default playwright backend too.
+  }
+  if (backend === "cdp-existing") {
+    return cdpUrl
+      ? { configured: true, source: "db", reason: "Browser automation attaches to the existing Chrome at the configured CDP URL." }
+      : { configured: false, source: "missing", reason: "The cdp-existing browser backend is selected but no CDP URL is set." };
+  }
+  try {
+    const fs = await import("node:fs");
+    const { chromium } = await import("playwright");
+    const executable = chromium.executablePath();
+    if (executable && fs.existsSync(executable)) {
+      return { configured: true, source: "runtime", reason: "The default playwright backend launches the locally installed Chromium on demand; no endpoint or key is needed." };
+    }
+  } catch {
+    // Playwright is not resolvable in this install.
+  }
+  return {
+    configured: false,
+    source: "missing",
+    reason: "Install the Playwright Chromium binary (pnpm playwright:install), or set PLAYWRIGHT_WS_ENDPOINT or BROWSERBASE_API_KEY for a remote browser.",
+  };
+}
+
 export async function getCapabilityState(): Promise<CapabilityState> {
-  const [channelRowsExist, modelRowsExist, computerUse] = await Promise.all([
+  const [channelRowsExist, modelRowsExist, computerUse, browser] = await Promise.all([
     checkChannelRowsExist(),
     checkModelRowsExist(),
     checkComputerUse(),
+    checkBrowserAutomation(),
   ]);
 
-  const browserConfigured =
-    envSet("PLAYWRIGHT_WS_ENDPOINT") || envSet("BROWSERBASE_API_KEY");
+  const browserConfigured = browser.configured;
 
   const imageConfigured =
     envSet("FAL_API_KEY") || envSet("OPENAI_API_KEY") || envSet("XAI_API_KEY");
@@ -112,10 +156,8 @@ export async function getCapabilityState(): Promise<CapabilityState> {
       implemented: true,
       configured: browserConfigured,
       ready: browserConfigured,
-      source: browserConfigured ? "env" : "missing",
-      reason: browserConfigured
-        ? "Browser automation is configured via PLAYWRIGHT_WS_ENDPOINT or BROWSERBASE_API_KEY."
-        : "Browser automation requires PLAYWRIGHT_WS_ENDPOINT or BROWSERBASE_API_KEY to be set.",
+      source: browser.source,
+      reason: browser.reason,
       setupPath: "/settings",
     },
 

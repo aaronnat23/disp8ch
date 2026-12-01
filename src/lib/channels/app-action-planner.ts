@@ -352,7 +352,7 @@ const ACTION_PARAM_GUIDE = [
   "create_workflow_from_template params: template?, templateKey?, name?, organizationId?, organizationStepId?, goalId?, goalStepId?",
   "toggle_workflow_active params: workflowId?, workflowName?, workflowStepId?, active(required boolean). Use active=true for activate/enable/turn on; active=false for deactivate/disable/turn off.",
   "update_workflow_node params: workflowId?, workflowName?, workflowStepId?, nodeId?, nodeLabel?, updates(object of field->value, e.g. {systemPrompt:\"...\", url:\"...\", temperature:0.2}). Use the node's label (e.g. \"Summarizer\", \"Web Search\") for nodeLabel.",
-  "set_workflow_node_model params: workflowId?, workflowName?, nodeId?, nodeLabel?, modelRef(required, e.g. \"deepseek-v4-flash\"). Omit nodeLabel to set the model on every agent node in the workflow.",
+  "set_workflow_node_model params: workflowId?, workflowName?, nodeId?, nodeLabel?, modelRef(required, e.g. \"deepseek-flash\"). Omit nodeLabel to set the model on every agent node in the workflow.",
   "create_goal params: title?, organizationId?, organizationStepId?",
   "update_goal params: goalId?, goalName?, goalStepId?, organizationId?, organizationName?, name?, description?, status?(planned|active|blocked|done), level?(vision|mission|objective|key_result), parentGoalId?, parentGoalName?",
   "update_agent_role params: agentId?, agentName?, agentStepId?, organizationId?, organizationName?, roleType?(orchestrator|operations|specialist|worker|support), roleTitle?, roleDescription?, reportsToAgentId?, reportsToAgentName?, capabilities?, voteWeight?, active?",

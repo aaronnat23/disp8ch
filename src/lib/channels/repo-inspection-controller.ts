@@ -235,7 +235,7 @@ function outputSummary(output: string): string {
   return text.slice(0, 360);
 }
 
-function inferReadLineRange(output: string): { lineStart?: number; lineEnd?: number } {
+export function inferReadLineRange(output: string): { lineStart?: number; lineEnd?: number } {
   const lineMatches = Array.from(output.matchAll(/^\s*(\d+)[|:]\s/gm), (match) => Number(match[1])).filter(Number.isFinite);
   if (lineMatches.length > 0) return { lineStart: Math.min(...lineMatches), lineEnd: Math.max(...lineMatches) };
   const range = output.match(/\blines?\s+(\d+)(?:\s*[-–]\s*(\d+))?/i);
@@ -243,7 +243,7 @@ function inferReadLineRange(output: string): { lineStart?: number; lineEnd?: num
   return {};
 }
 
-function extractSymbols(output: string): string[] {
+export function extractSymbols(output: string): string[] {
   const symbols = [
     ...Array.from(output.matchAll(/\b(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_$]+)/g), (m) => m[1]),
     ...Array.from(output.matchAll(/\b(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*=\s*(?:async\s*)?\(/g), (m) => m[1]),

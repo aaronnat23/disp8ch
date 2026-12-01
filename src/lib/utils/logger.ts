@@ -1,3 +1,5 @@
+import { isSecretKey } from "@/lib/workflows/secret-redaction";
+
 type LogLevel = "debug" | "info" | "warn" | "error";
 
 interface LogEntry {
@@ -15,7 +17,8 @@ const REDACT_PATTERNS: RegExp[] = [
   /\bsk-ant-[a-zA-Z0-9\-_]{20,}\b/g,          // Anthropic keys
   /\bsk-[a-zA-Z0-9\-_]{20,}\b/g,              // OpenAI-style keys
   /\bAIza[a-zA-Z0-9\-_]{35,}\b/g,             // Google API keys
-  /\bxox[baprs]-[a-zA-Z0-9-]{10,}\b/g,        // Slack tokens
+  /\bxox[baprse]-[a-zA-Z0-9-]{10,}\b/g,       // Slack bot/user/refresh tokens
+  /\bxapp-[a-zA-Z0-9-]{10,}\b/g,              // Slack app-level tokens
   /\bgh[pousr]_[a-zA-Z0-9]{20,}\b/g,          // GitHub tokens
   /\bgithub_pat_[a-zA-Z0-9_]{20,}\b/g,         // GitHub fine-grained tokens
   /\bglpat-[a-zA-Z0-9_-]{20,}\b/g,             // GitLab tokens
@@ -26,21 +29,19 @@ const REDACT_PATTERNS: RegExp[] = [
   /\b(api[_-]?key|api_token|access_token|secret|password|bearer)\s*[:=]\s*['"]?[a-zA-Z0-9\-_.+/]{16,}['"]?/gi,
 ];
 
-/** Object keys whose values are always redacted regardless of value length */
-const SENSITIVE_KEYS = new Set([
-  "api_key", "apikey", "api_token", "apitoken",
-  "access_token", "accesstoken",
-  "secret", "password", "passwd",
-  "bearer", "authorization",
-  "credential", "credentials",
-  "token", "auth",
-  "key",
-]);
+/**
+ * Extra keys the logger has always treated as sensitive on top of the shared classifier
+ * (`isSecretKey`), compared after lowercasing and stripping separators.
+ */
+const EXTRA_SENSITIVE_KEYS = new Set(["credential", "credentials", "auth", "key"]);
 
 function isSensitiveKey(k: string): boolean {
-  const lower = k.toLowerCase().replace(/[_\-]/g, "");
-  return SENSITIVE_KEYS.has(lower) || SENSITIVE_KEYS.has(k.toLowerCase());
+  if (isSecretKey(k)) return true;
+  return EXTRA_SENSITIVE_KEYS.has(k.toLowerCase().replace(/[_\-]/g, ""));
 }
+
+const LOG_DEPTH_LIMIT_MARKER = "[redacted: depth limit]";
+const MAX_LOG_REDACTION_DEPTH = 6;
 
 function redactString(value: string): string {
   let result = value;
@@ -51,16 +52,33 @@ function redactString(value: string): string {
   return result;
 }
 
+/**
+ * Strings under a sensitive key become [REDACTED]. Objects and arrays keep their shape with every
+ * string inside replaced; numbers and booleans are never touched.
+ */
+function redactSensitiveValue(value: unknown, depth = 0): unknown {
+  if (typeof value === "string") return "[REDACTED]";
+  if (value === null || typeof value !== "object") return value;
+  if (depth > MAX_LOG_REDACTION_DEPTH) return LOG_DEPTH_LIMIT_MARKER;
+  if (Array.isArray(value)) return value.map((v) => redactSensitiveValue(v, depth + 1));
+  const result: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    result[k] = redactSensitiveValue(v, depth + 1);
+  }
+  return result;
+}
+
 function redactValue(value: unknown, depth = 0): unknown {
-  if (depth > 6) return value;
   if (typeof value === "string") return redactString(value);
   if (value === null || value === undefined) return value;
   if (typeof value === "number" || typeof value === "boolean") return value;
+  // Past the depth limit strings are still scrubbed above; containers are never passed through raw.
+  if (depth > MAX_LOG_REDACTION_DEPTH) return LOG_DEPTH_LIMIT_MARKER;
   if (Array.isArray(value)) return value.map((v) => redactValue(v, depth + 1));
   if (typeof value === "object") {
     const result: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      result[k] = isSensitiveKey(k) ? "[REDACTED]" : redactValue(v, depth + 1);
+      result[k] = isSensitiveKey(k) ? redactSensitiveValue(v) : redactValue(v, depth + 1);
     }
     return result;
   }
@@ -120,16 +138,21 @@ function getLogMaxDays(): number {
   return _logMaxDays;
 }
 
+/** data/logs, or LOGS_PATH when it is set (the same folder the Logs page reads). */
+function getLogDir(pathModule: typeof import("path")): string {
+  return process.env.LOGS_PATH ? pathModule.resolve(process.env.LOGS_PATH) : pathModule.join(process.cwd(), "data", "logs");
+}
+
 function getDailyLogPath(fsModule: typeof import("fs"), pathModule: typeof import("path")): string {
   const date = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
-  return pathModule.join(process.cwd(), "data", "logs", `${date}.log`);
+  return pathModule.join(getLogDir(pathModule), `${date}.log`);
 }
 
 function maybePruneOldLogs(fsModule: typeof import("fs"), pathModule: typeof import("path")): void {
   if (_pruned) return;
   _pruned = true;
   try {
-    const dir = pathModule.join(process.cwd(), "data", "logs");
+    const dir = getLogDir(pathModule);
     const cutoff = Date.now() - getLogMaxDays() * 86_400_000;
     for (const file of fsModule.readdirSync(dir)) {
       if (!file.endsWith(".log")) continue;
@@ -150,7 +173,7 @@ function writeToLogFile(line: string): void {
     // eslint-disable-next-line
     const pathModule = require("path") as typeof import("path");
 
-    const logDir = pathModule.join(process.cwd(), "data", "logs");
+    const logDir = getLogDir(pathModule);
 
     if (!_logDirEnsured) {
       fsModule.mkdirSync(logDir, { recursive: true });

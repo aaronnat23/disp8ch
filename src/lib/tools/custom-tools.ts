@@ -1,3 +1,4 @@
+import { buildShellInvocation } from "@/lib/security/shell-sandbox";
 import type Database from "better-sqlite3";
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
@@ -383,10 +384,11 @@ export async function runCustomToolPreview(
     const command = renderCustomBashCommand(code, args, argsJson);
     const env = sanitizeHostExecEnv() as NodeJS.ProcessEnv;
     if (process.platform === "win32") {
+      const shell = buildShellInvocation(command);
       const { stdout, stderr } = await execFileAsync(
-        "cmd.exe",
-        ["/d", "/s", "/c", command],
-        { timeout: 30000, maxBuffer: 512 * 1024, windowsHide: true, env },
+        shell.bin,
+        shell.args,
+        { timeout: 30000, maxBuffer: 512 * 1024, env, ...shell.options },
       );
       return validateCustomToolOutput((stdout + (stderr ? `\nSTDERR:\n${stderr}` : "")).trim(), tool.outputMode, tool.outputSchema ?? null);
     }

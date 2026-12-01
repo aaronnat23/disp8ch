@@ -17,6 +17,7 @@ import { scheduleSessionIndex } from "@/lib/memory/session-watcher";
 import { createProvenance } from "@/lib/provenance";
 import { readCappedJson, RequestBodyTooLargeError } from "@/lib/security/body";
 import { verifyTeamsIngress } from "@/lib/security/channel-jwt";
+import { resolveChannelCredential } from "@/lib/channels/channel-credentials";
 
 export const dynamic = "force-dynamic";
 const TEAMS_MAX_BODY_BYTES = 128 * 1024;
@@ -29,7 +30,7 @@ const TEAMS_MAX_BODY_BYTES = 128 * 1024;
 export async function POST(request: NextRequest) {
   try {
     const activity = await readCappedJson<TeamsActivity>(request, TEAMS_MAX_BODY_BYTES);
-    const teamsAppId = getTeamsStatus().appId || String(process.env.TEAMS_APP_ID || "").trim();
+    const teamsAppId = getTeamsStatus().appId || resolveChannelCredential("TEAMS_APP_ID");
     await verifyTeamsIngress(request, activity, teamsAppId);
 
     if (activity.type !== "message" || !activity.text?.trim()) {

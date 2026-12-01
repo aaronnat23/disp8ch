@@ -2,6 +2,7 @@
   "id": "whatsapp",
   "name": "WhatsApp",
   "description": "WhatsApp session pairing, inbox routing, and message delivery guidance.",
+  "keywords": ["whatsapp"],
   "skills": ["./skills"],
   "configSchema": {
     "type": "object",

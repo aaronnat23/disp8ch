@@ -13,6 +13,40 @@ export type ReleaseNote = {
 
 export const releaseNotes: ReleaseNote[] = [
   {
+    version: "1.6.0",
+    date: "2026-12-01",
+    title: "Trusted extensions and more grounded answers",
+    summary:
+      "Extensions gain versioned manifests, safe install and update, and MCP servers; Stop and per-turn usage give real control over each turn; and answers stay closer to their evidence while getting faster.",
+    sections: [
+      {
+        title: "Extensions you can install, update, and trust",
+        items: [
+          "Manifests declare a version and compatible app range; incompatible extensions stay installed but do not load, show why, and recover once compatible.",
+          "Installs start with a preview that writes nothing, can be pinned to a content digest, and refuse unsafe git refs; updates are staged so a failed update keeps the working version.",
+          "Extensions can bring MCP servers under the same per-agent scope and approval gates, the Extensions page was rebuilt around preview and confirmations, and WebChat suggests an installed extension only when a request needs it.",
+        ],
+      },
+      {
+        title: "Control over every turn",
+        items: [
+          "Stop closes in-flight model requests within a second and no further model or tool call starts in a stopped turn.",
+          "Each turn records model calls, tokens, and cached tokens; large tool outputs stay in the calling agent's own folder.",
+          "Channel credentials entered in Settings are saved to the encrypted secret store, never to the process environment, and are removed on disconnect.",
+        ],
+      },
+      {
+        title: "More grounded, faster answers",
+        items: [
+          "Evidence-based answers no longer introduce figures or times the evidence does not support, and diagnoses answer faster.",
+          "Exact repository lookups are re-checked against the file that was read, with one final rewrite instead of two and no extra memory query-rewrite call before each turn.",
+          "Plans for other products stay generic, requested sections keep one heading style, research answers keep one linked source list, and official-docs requests stay on official sources.",
+          "Windows verification passed TypeScript, lint with no new warnings, the production build, and all 88 release suites.",
+        ],
+      },
+    ],
+  },
+  {
     version: "1.5.0",
     date: "2026-09-02",
     title: "Contextual discovery and durable teammates",

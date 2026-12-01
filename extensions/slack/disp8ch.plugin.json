@@ -2,6 +2,7 @@
   "id": "slack",
   "name": "Slack",
   "description": "Slack delivery guidance and runtime status for fast-moving team workflows.",
+  "keywords": ["slack"],
   "skills": ["./skills"],
   "configSchema": {
     "type": "object",
